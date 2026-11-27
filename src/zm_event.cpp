@@ -38,6 +38,11 @@ const char * Event::frame_type_names[3] = { "Normal", "Bulk", "Alarm" };
 
 int Event::pre_alarm_count = 0;
 
+std::string EventNameOnCloseSql(const std::string &prefix, uint64_t id) {
+  return stringtf("IF(Name='New Event', CONCAT(LEFT('%s', %d), '%" PRIu64 "'), Name)",
+                  zmDbEscapeString(prefix).c_str(), EventNamePrefixLength(id), id);
+}
+
 Event::PreAlarmData Event::pre_alarm_data[MAX_PRE_ALARM_FRAMES] = {};
 
 Event::Event(
@@ -164,13 +169,19 @@ Event::Event(
                       monitor->Latitude(),
                       monitor->Longitude()
                     );
-  // zmDbDoInsert returns 0 on a failure it will not retry itself, so back off and give up after a few tries
+  // zmDbDoInsert returns 0 on a failure it will not retry itself. Recording
+  // matters more than the row, so after a few tries record under a time-based
+  // id and leave the row to zmrecover.pl, which gives it a normal id. Shutting
+  // down leaves no time to retry, but the frames still need an id to go under.
   int insert_attempts = 0;
   do {
     id = zmDbDoInsert(sql);
-    if (id or zm_terminate) break;
-    if (++insert_attempts >= 10) {
-      Error("Unable to insert event after %d attempts", insert_attempts);
+    if (id) break;
+    if (++insert_attempts >= 3 or zm_terminate) {
+      id = EventFallbackId(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count(), monitor->Id());
+      Error("Unable to insert event for monitor %u after %d attempts, recording it as event %" PRIu64
+          " without a database row. Run zmrecover.pl to add it.", monitor->Id(), insert_attempts, id);
       break;
     }
     sleep(1);
@@ -540,14 +551,15 @@ Event::~Event() {
   // Conditionally update Name only if it hasn't been changed by the user during recording.
   std::string sql = stringtf(
       "UPDATE Events SET"
+      // ai_server writes Notes in this synchronous close UPDATE; upstream does not.
       " Notes='%s',"
-      " Name = IF(Name='New Event', CONCAT(LEFT('%s', %d), '%" PRIu64 "'), Name),"
+      " Name = %s,"
       " EndDateTime = from_unixtime(%jd), Length = %.2f, Frames = %d,"
       " AlarmFrames = %d, TotScore = %d, AvgScore = %d, MaxScore = %d,"
       " MaxScoreFrameId=%d, DefaultVideo='%s', DiskSpace=%" PRIu64
       " WHERE Id = %" PRIu64,
       zmDbEscapeString(notes).c_str(),
-      monitor->Substitute(monitor->EventPrefix(), start_time).c_str(), EventNamePrefixLength(id), id,
+      EventNameOnCloseSql(monitor->Substitute(monitor->EventPrefix(), start_time), id).c_str(),
       static_cast<intmax_t>(std::chrono::system_clock::to_time_t(end_time.load())),
       delta_time.count(),
       frames.load(), alarm_frames.load(),
@@ -1269,7 +1281,7 @@ void Event::Run() {
     // Try another
     Warning("Failed creating event dir at %s", storage->Path());
 
-    std::string sql = stringtf("SELECT `Id` FROM `Storage` WHERE `Id` != %u AND `Enabled`=true", storage->Id());
+    std::string sql = stringtf("SELECT `Id` FROM `Storage` WHERE `Enabled` AND `Id` != %u", storage->Id());
     if (monitor->ServerId())
       sql += stringtf(" AND ServerId=%u", monitor->ServerId());
 
@@ -1290,9 +1302,10 @@ void Event::Run() {
     if (!storage) {
       Info("No valid local storage area found.  Trying all other areas.");
       // Try remote
-      sql = "SELECT `Id` FROM `Storage` WHERE ServerId IS NULL";
+      sql = "SELECT `Id` FROM `Storage` WHERE `Enabled` AND (ServerId IS NULL";
       if (monitor->ServerId())
         sql += stringtf(" OR ServerId != %u", monitor->ServerId());
+      sql += ")";
 
       result = zmDbFetch(sql);
       if (result) {
@@ -1308,12 +1321,16 @@ void Event::Run() {
       }
     }
     if (!storage) {
-      storage = new Storage();
-      Warning("Failed to find a storage area to save events.");
+      // Last resort: keep the monitor's own area (the built-in default path when no Storage rows exist).
+      // Events.StorageId already holds that area's Id from the insert, so the row stays consistent with the files.
+      storage = monitor->getStorage();
+      Error("Failed to find a storage area to save events, event %" PRIu64 " will use %s which could not be written", id, storage->Path());
+      SetPath(storage);
+    } else {
+      sql = stringtf("UPDATE Events SET StorageId = '%d', Scheme = '%s' WHERE Id=%" PRIu64, storage->Id(), storage->SchemeString().c_str(), id);
+      zmDbDo(sql);
+      storage_id = storage->Id();
     }
-    sql = stringtf("UPDATE Events SET StorageId = '%d', Scheme = '%s' WHERE Id=%" PRIu64, storage->Id(), storage->SchemeString().c_str(), id);
-    zmDbDo(sql);
-    storage_id = storage->Id();
   }  // end if ! setPath(Storage)
   Debug(1, "Using storage area at %s", path.c_str());
 

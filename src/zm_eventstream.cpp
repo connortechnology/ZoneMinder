@@ -482,6 +482,11 @@ int EventStream::LoopedFrameId(int frame_id, int num_frames) {
   return frame_id < 1 ? num_frames : 1;
 }
 
+Microseconds EventStream::TailPollDelta(bool in_progress, int frame_id, int num_frames, Microseconds delta) {
+  if (in_progress && frame_id > num_frames) return std::chrono::duration_cast<Microseconds>(STREAM_PAUSE_WAIT);
+  return delta;
+}
+
 int EventStream::InitialFrameId(int requested, size_t num_frames) {
   return (requested < 1 || requested > (int)num_frames) ? 1 : requested;
 }
@@ -712,10 +717,14 @@ void EventStream::processCommand(const CmdMsg *msg) {
     break;
   case CMD_SEEK : {
     time_to_event = Seconds(0);
-    double int_part = ((unsigned char) msg->msg_data[1] << 24) | ((unsigned char) msg->msg_data[2] << 16)
-                      | ((unsigned char) msg->msg_data[3] << 8) | (unsigned char) msg->msg_data[4];
-    double dec_part = ((unsigned char) msg->msg_data[5] << 24) | ((unsigned char) msg->msg_data[6] << 16)
-                      | ((unsigned char) msg->msg_data[7] << 8) | (unsigned char) msg->msg_data[8];
+    uint32_t int_part = (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[1])) << 24)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[2])) << 16)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[3])) << 8)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[4]));
+    uint32_t dec_part = (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[5])) << 24)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[6])) << 16)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[7])) << 8)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[8]));
 
     FPSeconds offset = FPSeconds(int_part + dec_part / 1000000.0);
     if (offset < Seconds(0)) {
@@ -1226,6 +1235,9 @@ bool EventStream::sendFrame(Microseconds delta_us) {
       switch ( type ) {
       case STREAM_SINGLE :
       case STREAM_JPEG :
+        // ai_server encodes through the avcodec context rather than the libjpeg
+        // StreamBase::encodeJpeg() upstream calls here. The stream's quality=
+        // (0 falls back to config) is baked into the context at initContexts.
         if ((!mJpegCodecContext) || (
               mJpegCodecContext->width != l_width
               ||
@@ -1234,7 +1246,7 @@ bool EventStream::sendFrame(Microseconds delta_us) {
               )
             ) {
           initContexts(send_image->Width(), send_image->Height(), send_image->AVPixFormat(),
-              l_width, l_height, config.jpeg_stream_quality);
+              l_width, l_height, quality ? quality : config.jpeg_stream_quality);
         }
         Debug(1, "Encoding");
         send_image->EncodeJpeg(img_buffer, &img_buffer_size, mJpegCodecContext, mJpegSwsContext);
@@ -1491,6 +1503,7 @@ void EventStream::runStream() {
                 FPSeconds(elapsed).count()
                );
         }  // end if not at end of event
+        delta = TailPollDelta(event_data->in_progress, curr_frame_id, num_frames, delta);
       } else if (holding_for_hint) {
         // Holding on the last frame, like a pause, until the UI's hint arrives.
         // Check back soon: the hint is usually a request or two away.

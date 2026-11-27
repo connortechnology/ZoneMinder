@@ -26,6 +26,7 @@
 #include <libavutil/pixdesc.h>
 
 #include <arpa/inet.h>
+#include <cstdint>
 #include <glob.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -155,10 +156,14 @@ void MonitorStream::processCommand(const CmdMsg *msg) {
     }
     break;
   case CMD_MAXFPS : {
-    double int_part = ((unsigned char) msg->msg_data[1] << 24) | ((unsigned char) msg->msg_data[2] << 16)
-                      | ((unsigned char) msg->msg_data[3] << 8) | (unsigned char) msg->msg_data[4];
-    double dec_part = ((unsigned char) msg->msg_data[5] << 24) | ((unsigned char) msg->msg_data[6] << 16)
-                      | ((unsigned char) msg->msg_data[7] << 8) | (unsigned char) msg->msg_data[8];
+    uint32_t int_part = (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[1])) << 24)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[2])) << 16)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[3])) << 8)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[4]));
+    uint32_t dec_part = (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[5])) << 24)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[6])) << 16)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[7])) << 8)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(msg->msg_data[8]));
 
     maxfps = (int_part + dec_part / 1000000.0);
 
@@ -453,17 +458,22 @@ bool MonitorStream::sendFrame(Image *image, SystemTimePoint timestamp) {
 
     switch (type) {
       case STREAM_JPEG :
+        // ai_server encodes the stream JPEG through the avcodec context rather
+        // than libjpeg. The stream's quality= (0 falls back to config) is baked
+        // into the context at initContexts time; it is constant for the
+        // connection, so it only needs to be applied when the context is built.
         if ((!mJpegCodecContext) || (mJpegCodecContext->width != l_width
               || (mJpegCodecContext->height != l_height)
               || (mJpegPixelFormat != send_image->AVPixFormat())
               )) {
+          const int stream_quality = quality ? quality : config.jpeg_stream_quality;
           if (mJpegCodecContext) {
-            Debug(1, "Need to initContexts because %dx%d %d quality %d != %dx%d %d quality %d",
-                mJpegCodecContext->width, mJpegCodecContext->height, mJpegPixelFormat, config.jpeg_stream_quality,
-                l_width, l_height, send_image->AVPixFormat(), config.jpeg_stream_quality);
+            Debug(1, "Need to initContexts because %dx%d %d != %dx%d %d quality %d",
+                mJpegCodecContext->width, mJpegCodecContext->height, mJpegPixelFormat,
+                l_width, l_height, send_image->AVPixFormat(), stream_quality);
           }
           initContexts(send_image->Width(), send_image->Height(), send_image->AVPixFormat(),
-              l_width, l_height, config.jpeg_stream_quality);
+              l_width, l_height, stream_quality);
         }
         if (!send_image->EncodeJpeg(img_buffer, &img_buffer_size, mJpegCodecContext, mJpegSwsContext)) {
           return false;
@@ -1288,13 +1298,15 @@ void MonitorStream::SingleImage(int scale) {
     l_width = floor(l_width * factor);
     Debug(1, "Adjust height to 128 using factor %.2f", factor);
   }
-
-  if ((!mJpegCodecContext) 
-      || mJpegCodecContext->width != l_width 
-      || mJpegCodecContext->height != l_height 
+  // ai_server encodes through the avcodec context below rather than the libjpeg
+  // StreamBase::encodeJpeg() upstream calls here, so it is not called. The
+  // stream's quality= (0 falls back to config) is baked into the context.
+  if ((!mJpegCodecContext)
+      || mJpegCodecContext->width != l_width
+      || mJpegCodecContext->height != l_height
       || mJpegPixelFormat != pixformat) {
     initContexts(snap_image->Width(), snap_image->Height(), pixformat,
-        l_width, l_height, config.jpeg_stream_quality);
+        l_width, l_height, quality ? quality : config.jpeg_stream_quality);
   }
   if (snap_image->EncodeJpeg(img_buffer, &img_buffer_size, mJpegCodecContext, mJpegSwsContext)) {
     fprintf(stdout,

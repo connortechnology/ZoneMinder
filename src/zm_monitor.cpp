@@ -395,6 +395,16 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
   col++;
   delete storage;
   storage = new Storage(storage_id);
+  if (p != QUERY && Storage::NeedsFallback(storage_id, storage->Id())) {
+    // The configured storage area is gone, use another real one instead of the built-in events path.
+    // Only the processes that write events need this, query loads (zms, zmu, web) leave it alone.
+    zmDbRow storage_row;
+    if (storage_row.fetch(Storage::FallbackSql(storage_id, server_id))) {
+      delete storage;
+      storage = new Storage(static_cast<unsigned int>(atoi(storage_row[0])));
+      Warning("Storage area %u not found for monitor %u, using storage area %u", storage_id, id, storage->Id());
+    }
+  }
 
   if (!strcmp(dbrow[col], "Local")) {
     type = LOCAL;
@@ -625,7 +635,7 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
 
   /* "ImageBufferCount, `MaxImageBufferCount`, WarmupCount, PreEventCount,
    * PostEventCount, StreamReplayBuffer, AlarmFrameCount, " */
-  image_buffer_count = atoi(dbrow[col]);
+  image_buffer_count = SanitiseImageBufferCount(atoi(dbrow[col]));
   col++;
   max_image_buffer_count = atoi(dbrow[col]);
   col++;
@@ -1052,6 +1062,16 @@ std::shared_ptr<Monitor> Monitor::Load(unsigned int p_id, bool load_zones,
   monitor->Load(dbrow.mysql_row(), load_zones, purpose);
 
   return monitor;
+}
+
+// ImageBufferCount comes straight from the database and the API accepts 0 or negative values. Zero makes
+// Capture() take image_count % 0 and connect() index analysis_image_buffer[-1], so keep to the smallest value the web UI accepts.
+int Monitor::SanitiseImageBufferCount(int count) {
+  if (count < 1) {
+    Warning("ImageBufferCount %d is invalid, using 2", count);
+    return 2;
+  }
+  return count;
 }
 
 bool Monitor::connect() {
@@ -2103,8 +2123,15 @@ bool Monitor::TimeSectionCrossed(int64_t prev_sec, int64_t cur_sec, int64_t sect
   return (cur_sec / section_length_sec) != (prev_sec / section_length_sec);
 }
 
+std::string Monitor::EventCauseForOpen(const std::string &cause, const std::string &alarm_cause, State state) {
+  if (!cause.empty()) return cause;
+  if (state == ALARM and !alarm_cause.empty()) return alarm_cause;
+  return "Continuous";
+}
+
 void Monitor::ClearAlarmTracking() {
   EmptyPreAlarmFrames();
+  alarm_cause_.clear();
   alert_to_alarm_frame_count = alarm_frame_count;
 }
 
@@ -2840,6 +2867,8 @@ int Monitor::Analyse() {
         const bool time_section_crossed = TimeSectionCrossed(last_section_sec_, this_section_sec, Seconds(section_length).count());
         last_section_sec_ = this_section_sec;
 
+        if (state == ALARM and !cause.empty()) alarm_cause_ = cause;
+
         if (event) {
           Debug(1, "Event %" PRIu64 ", alarm frames %d <? alarm_frame_count %d duration:%.2f close mode %d",
                 event->Id(), event->AlarmFrames(), alarm_frame_count,
@@ -3002,8 +3031,9 @@ int Monitor::Analyse() {
                  static_cast<int64>(std::chrono::duration_cast<Seconds>(packet->timestamp.time_since_epoch()).count()),
                  static_cast<int64>(std::chrono::duration_cast<Seconds>(packet->timestamp.time_since_epoch() % section_length).count())
                 );
-            if ((event = openEvent(&packet_lock, cause.empty() ? "Continuous" : cause, noteSetMap, counting_boundary)) != nullptr) {
-              Info("Opened new event %" PRIu64 " %s", event->Id(), cause.empty() ? "Continuous" : cause.c_str());
+            const std::string open_cause = EventCauseForOpen(cause, alarm_cause_, state);
+            if ((event = openEvent(&packet_lock, open_cause, noteSetMap, counting_boundary)) != nullptr) {
+              Info("Opened new event %" PRIu64 " %s", event->Id(), open_cause.c_str());
             }
           }
         } else if (noteSetMap.size() > 0) {
@@ -4074,7 +4104,7 @@ std::string Monitor::RtspUrlFromRemote(
     if (!pass.empty()) url += ":" + UriEncode(pass);
     url += "@";
   }
-  url += host;
+  url += UrlHost(host);
   // The stored port is kept even when it is the default, so the operator can
   // paste the result without having to know what the default is.
   if (!port.empty()) url += ":" + port;
@@ -4630,15 +4660,22 @@ bool Monitor::setupConvertContext(const AVFrame *input_frame, const Image *image
   AVPixelFormat origPixFormat = (AVPixelFormat)input_frame->format;
   AVPixelFormat inputPixFormat = fix_deprecated_pix_fmt(origPixFormat);
 
-  convert_context = sws_getContext(
-      input_frame->width, input_frame->height, inputPixFormat, image->Width(),
-      image->Height(), imagePixFormat, SWS_BICUBIC, nullptr, nullptr, nullptr);
+  // Called for every decoded frame: keeps the context while the frame's size and
+  // format are unchanged and rebuilds it when the stream changes them.
+  convert_context = sws_getCachedContext(
+                      convert_context,
+                      input_frame->width,
+                      input_frame->height,
+                      inputPixFormat,
+                      image->Width(), image->Height(),
+                      imagePixFormat, SWS_BICUBIC,
+                      nullptr, nullptr, nullptr);
   if (convert_context == nullptr) {
     Error("Unable to create conversion context from %s to %s",
           av_get_pix_fmt_name(inputPixFormat),
           av_get_pix_fmt_name(imagePixFormat));
   } else {
-    Debug(1, "Setup conversion context for %dx%d %s to %dx%d %s",
+    Debug(3, "Setup conversion context for %dx%d %s to %dx%d %s",
           input_frame->width, input_frame->height,
           av_get_pix_fmt_name(inputPixFormat),
           image->Width(), image->Height(),
@@ -5344,6 +5381,10 @@ void Monitor::closeEvent() {
     Debug(1, "close_event_thread: event %" PRId64 " deleted", event_id);
 
     if (!command.empty()) {
+      // The event's frame and stats rows are inserted through dbQueue; wait for
+      // them so the command finds every record of the finished event.
+      if (!dbQueue.drain(std::chrono::seconds(30)))
+        Warning("Event %" PRId64 ": database writes still pending, running EventEndCommand anyway", event_id);
       fflush(nullptr);
       if (fork() == 0) {
         Logger *log = Logger::fetch();

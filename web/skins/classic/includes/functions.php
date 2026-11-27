@@ -135,6 +135,8 @@ echo output_cache_busted_stylesheet_links(array(
     echo output_link_if_exists(array('/css/base/views/control.css'));
     if ( $css != 'base' )
       echo output_link_if_exists(array('/css/'.$css.'/views/control.css'));
+  } else if ( $basename == 'event' ) {
+    echo output_link_if_exists(array('/assets/glightbox/dist/css/glightbox.min.css'));
   }
 ?>
   <style>
@@ -1676,7 +1678,7 @@ function getMontageReviewHTML($view, $forLeftBar = false, $customLabel = null) {
   $skipTranslate = $customLabel !== null;
 
   if ( canView('Events') ) {
-    if ( isset($_REQUEST['filter']['Query']['terms']['attr']) ) {
+    if ( isset($_REQUEST['filter']['Query']['terms']) and is_array($_REQUEST['filter']['Query']['terms']) ) {
       $terms = $_REQUEST['filter']['Query']['terms'];
       $count = 0;
       foreach ($terms as $term) {
@@ -2076,6 +2078,9 @@ function xhtmlFooter() {
     echo output_script_if_exists(array('assets/pro-sidebar-template/dist/main.js'));
     echo output_script_if_exists(array('assets/mb.extruder/inc/mbExtruder.js'));
     echo output_script_if_exists(array('assets/swiped-events/dist/swiped-events.min.js'));
+  }
+  if ( $basename == 'event' ) {
+    echo output_script_if_exists(array('assets/glightbox/dist/js/glightbox.min.js'));
   }
   if ( $basename == 'montage' ) {
   } else if ( $basename == 'watch' || $basename == 'event') {
