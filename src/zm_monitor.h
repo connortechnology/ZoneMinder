@@ -84,6 +84,11 @@ extern "C" {
 
 class Group;
 class MonitorLinkExpression;
+
+// Opens the shared memory map file of a monitor. zmc (create) makes it with
+// mode 0660 regardless of its umask, then puts the umask back so the files it
+// creates later are not world-writable.
+int OpenMonitorMapFile(const char *path, bool create);
 class StreamSocket;
 
 // Structure to hold per-class AI detection settings
@@ -725,8 +730,9 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   std::string onvif_username;
   std::string onvif_password;
   std::string onvif_options;
-  bool onvif_event_listener;
-  bool use_Amcrest_API;
+  bool        onvif_event_listener;
+  bool        onvif_event_tags;  // tag events with the objects ONVIF alarms name
+  bool        use_Amcrest_API;
 
   std::string device;
   int palette;

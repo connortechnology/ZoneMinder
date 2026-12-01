@@ -103,11 +103,7 @@ class UsersController extends AppController {
         $message = 'Saved';
         $id = $this->User->id;
       } else {
-        $message = 'Error';
-        // if there is a validation message, use it
-        if (!$this->User->validates()) {
-          $message = $this->User->validationErrors;
-        }
+        $message = $this->User->validationErrors ? $this->User->validationErrors : 'Error';
         $this->response->statusCode(400);
       }
     } else {
@@ -169,10 +165,7 @@ class UsersController extends AppController {
 			} else if ( $this->User->save($data, true, $fieldList) ) {
 				$message = 'Saved';
 			} else {
-				$message = 'Error';
-      if (!$this->User->validates()) {
-        $message = $this->User->validationErrors;
-      }
+				$message = $this->User->validationErrors ? $this->User->validationErrors : 'Error';
 			}
     if ($message != 'Saved') $this->response->statusCode(400);
 
@@ -203,11 +196,15 @@ class UsersController extends AppController {
 		}
 		$this->request->allowMethod('post', 'delete');
 		# User_Preferences has no ON DELETE CASCADE, so the user can't be deleted while it has rows.
+		$ds = $this->User->getDataSource();
+		$ds->begin();
 		$this->loadModel('UserPreference');
 		$this->UserPreference->deleteAll(array('UserPreference.UserId' => $id), false);
 		if ($this->User->delete()) {
+			$ds->commit();
 			$message = 'The user has been deleted.';
 		} else {
+			$ds->rollback();
 			throw new InternalErrorException(__('The user could not be deleted.'));
 		}
 		$this->set(array(

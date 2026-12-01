@@ -116,7 +116,7 @@ std::string load_monitor_sql =
   "`Latitude`, `Longitude`, "
   "`RTSPServer`, `RTSPStreamName`, `SOAP_wsa_compl`, `ONVIF_Alarm_Text`,"
   "`ONVIF_URL`, `ONVIF_EVENTS_PATH`, `ONVIF_Username`, `ONVIF_Password`, `ONVIF_Options`, "
-  "`ONVIF_Event_Listener`, `use_Amcrest_API`,"
+  "`ONVIF_Event_Listener`, `ONVIF_Event_Tags`, `use_Amcrest_API`,"
   "`SignalCheckPoints`, `SignalCheckColour`, `Importance`-1, ZoneCount "
 #if MOSQUITTOPP_FOUND
     ", `MQTT_Enabled`, `MQTT_Subscriptions`"
@@ -195,6 +195,7 @@ Monitor::Monitor() :
   pass(),
   //path
   onvif_event_listener(false),
+  onvif_event_tags(false),
   use_Amcrest_API(false),
   //device
   palette(0),
@@ -735,8 +736,7 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
   onvif_alarm_txt = std::string(dbrow[col] ? dbrow[col] : "");
   col++;
 
-  /* "`ONVIF_URL`, `ONVIF_Username`, `ONVIF_Password`, `ONVIF_Options`,
-   * `ONVIF_Event_Listener`, `use_Amcrest_API`, " */
+  /* "`ONVIF_URL`, `ONVIF_Username`, `ONVIF_Password`, `ONVIF_Options`, `ONVIF_Event_Listener`, `ONVIF_Event_Tags`, `use_Amcrest_API`, " */
   onvif_url = std::string(dbrow[col] ? dbrow[col] : "");
   col++;
   if (onvif_url.empty()) {
@@ -755,6 +755,8 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
   onvif_options = std::string(dbrow[col] ? dbrow[col] : "");
   col++;
   onvif_event_listener = (*dbrow[col] != '0');
+  col++;
+  onvif_event_tags = dbrow[col] && (*dbrow[col] != '0');
   col++;
   use_Amcrest_API = (*dbrow[col] != '0');
   col++;
@@ -855,6 +857,14 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
   }
 
 }  // Monitor::Load(MYSQL_ROW dbrow, bool load_zones=true, Purpose p = QUERY)
+
+int OpenMonitorMapFile(const char *path, bool create) {
+  if (!create) return open(path, O_RDWR);
+  mode_t old_umask = umask(0);
+  int fd = open(path, O_RDWR|O_CREAT, (mode_t)0660);
+  umask(old_umask);
+  return fd;
+}
 
 void Monitor::LoadCamera() {
   if (camera) return;
@@ -1135,12 +1145,7 @@ bool Monitor::connect() {
         static_cast<intmax_t>(mem_size));
 #if ZM_MEM_MAPPED
   mem_file = stringtf("%s/zm.mmap.%u", staticConfig.PATH_MAP.c_str(), id);
-  if (purpose != CAPTURE) {
-    map_fd = open(mem_file.c_str(), O_RDWR);
-  } else {
-    umask(0);
-    map_fd = open(mem_file.c_str(), O_RDWR | O_CREAT, (mode_t)0660);
-  }
+  map_fd = OpenMonitorMapFile(mem_file.c_str(), purpose == CAPTURE);
 
   if (map_fd < 0) {
     Info("Can't open memory map file %s: %s", mem_file.c_str(),
@@ -2495,6 +2500,7 @@ int Monitor::Analyse() {
 
       std::string cause;
       Event::StringSetMap noteSetMap;
+      Event::StringSet onvif_tags;
       SystemTimePoint counting_boundary;
 
 #ifdef WITH_GSOAP
@@ -2502,7 +2508,13 @@ int Monitor::Analyse() {
         score += 9;
         Event::StringSet noteSet;
         noteSet.insert("ONVIF");
-        onvif->setNotes(noteSet);
+        // What the camera detected goes in the tags when they are on, so the
+        // note does not repeat it.
+        if (onvif_event_tags) {
+          onvif->setTags(onvif_tags);
+        } else {
+          onvif->setNotes(noteSet);
+        }
         noteSetMap[MOTION_CAUSE] = noteSet;
         if (!cause.empty()) cause += ", ";
         cause += "ONVIF";
@@ -3038,8 +3050,11 @@ int Monitor::Analyse() {
           }
         } else if (noteSetMap.size() > 0) {
           event->updateNotes(noteSetMap);
-        }  // end if ! event
-      }  // end if signal
+        } // end if ! event
+        if (event) {
+          for (const std::string &tag : onvif_tags) event->AddTag(tag, packet->timestamp);
+        }
+      } // end if signal
 
       packet->score = score;
 #ifdef WITH_GSOAP

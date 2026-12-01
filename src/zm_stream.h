@@ -248,6 +248,8 @@ class StreamBase {
   virtual void processCommand(const CmdMsg *msg)=0;
   void reserveTempImgBuffer(size_t size);
   bool initContexts(int in_width, int in_height, AVPixelFormat p_format, int out_width, int out_height, unsigned int quality);
+  // Compresses the image into temp_img_buffer, which may be reallocated. Returns the compressed length, 0 on failure.
+  size_t zipImageToTempBuffer(const Image &image);
 
  public:
   StreamBase():
