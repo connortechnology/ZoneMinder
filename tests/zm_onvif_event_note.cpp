@@ -20,6 +20,13 @@
 #ifdef WITH_GSOAP
 #include <memory>
 
+// zm_monitor_onvif.h pulls in nlohmann/json.hpp, which includes <any>. Pull
+// those in first so they are already guarded: on GCC 15 <any> is otherwise
+// first seen below, under "#define private public", which turns the access
+// specifiers inside std::any's internal managers public and fails to compile.
+#include <any>
+#include <nlohmann/json.hpp>
+
 #define private public
 #define protected public
 #include "zm_monitor_onvif.h"
