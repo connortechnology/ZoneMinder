@@ -257,6 +257,7 @@ class Monitor extends ZM_Object {
     'StreamChannel'   => 'Restream',
     'Go2RTCEnabled'   => array('type'=>'integer','default'=>0),
     'Go2RTCDisableBackChannel'   => array('type'=>'boolean','default'=>1),
+    'CPUAffinity'   => array('type'=>'boolean','default'=>0),
     'JanusEnabled'   => array('type'=>'boolean','default'=>0),
     'JanusAudioEnabled'   => array('type'=>'boolean','default'=>0),
     'Janus_Profile_Override'   => '',
@@ -797,11 +798,16 @@ class Monitor extends ZM_Object {
     }
     // Hand back whether it actually saved. This is a soft delete, so a failing
     // UPDATE (an out of range Importance, for one) leaves the monitor in place,
-    // and the caller has no other way to notice. See #4215.
+    // and the caller has no other way to notice. See #4215. A crontab that
+    // cannot be rebuilt does not undo the delete, so it is only recorded in
+    // get_last_error() for the caller to show.
     $saved = $this->save(['Deleted'=>true]);
     if ($saved) {
       require_once('CronTab.php');
-      cronRebuild();
+      if (cronRebuild() === false) {
+        $this->_last_error = 'The monitor was deleted, but the crontab could not be updated.';
+        Error('Monitor '.$this->{'Id'}.': '.$this->_last_error);
+      }
     }
     return $saved;
   }
@@ -841,7 +847,12 @@ class Monitor extends ZM_Object {
     dbQuery('DELETE FROM Event_Summaries WHERE MonitorId = ?', array($this->{'Id'}));
     dbQuery('DELETE FROM Monitors WHERE Id = ?', array($this->{'Id'}));
     require_once('CronTab.php');
-    cronRebuild();
+    if (cronRebuild() === false) {
+      $this->_last_error = 'The monitor was destroyed, but the crontab could not be updated.';
+      Error('Monitor '.$this->{'Id'}.': '.$this->_last_error);
+      return false;
+    }
+    return true;
   } // end function destroy
 
   public function Storage($new = null) {
@@ -1409,7 +1420,7 @@ class Monitor extends ZM_Object {
 
     if ($this->Type() == 'WebSite') {
       $html .= getWebSiteUrl(
-        'liveStream'.$this->Id(), $this->Path(),
+        'liveStream'.$this->Id(), $this->canEdit() ? $this->Path() : removeUserinfo($this->Path()),
         ( isset($options['width']) ? $options['width'] : NULL ),
         ( isset($options['height']) ? $options['height'] : NULL ),
         $this->Name()

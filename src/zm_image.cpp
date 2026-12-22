@@ -25,6 +25,7 @@
 #include "zm_swscale.h"
 #include "zm_utils.h"
 #include <algorithm>
+#include <cstring>
 #include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
@@ -2113,11 +2114,11 @@ bool Image::DecodeJpeg(const JOCTET *inbuffer, int inbuffer_size, unsigned int p
   return true;
 }
 
-bool Image::EncodeJpeg(JOCTET *outbuffer, size_t *outbuffer_size, int quality_override) const {
+bool Image::EncodeJpeg(JOCTET *outbuffer, size_t outbuffer_capacity, size_t *outbuffer_size, int quality_override) const {
   if ( config.colour_jpeg_files && (imagePixFormat == AV_PIX_FMT_GRAY8) ) {
     Image temp_image(*this);
     temp_image.Colourise(ZM_COLOUR_RGB24, ZM_SUBPIX_ORDER_RGB);
-    return temp_image.EncodeJpeg(outbuffer, outbuffer_size, quality_override);
+    return temp_image.EncodeJpeg(outbuffer, outbuffer_capacity, outbuffer_size, quality_override);
   }
 
   std::unique_lock<std::mutex> lck(jpeg_mutex);
@@ -2134,7 +2135,7 @@ bool Image::EncodeJpeg(JOCTET *outbuffer, size_t *outbuffer_size, int quality_ov
     jpeg_create_compress(cinfo);
   }
 
-  zm_jpeg_mem_dest(cinfo, outbuffer, outbuffer_size);
+  zm_jpeg_mem_dest(cinfo, outbuffer, outbuffer_capacity, outbuffer_size);
 
   cinfo->image_width = width;   /* image width and height, in pixels */
   cinfo->image_height = height;
@@ -2241,6 +2242,12 @@ bool Image::EncodeJpeg(JOCTET *outbuffer, size_t *outbuffer_size, int quality_ov
 
   jpeg_finish_compress(cinfo);
 
+  if (zm_jpeg_mem_dest_overflowed(cinfo)) {
+    // A large scale or a detailed frame can make a JPEG bigger than the buffer.
+    Error("EncodeJpeg: a %ux%u JPEG does not fit in the %zu byte buffer", width, height, outbuffer_capacity);
+    *outbuffer_size = 0;
+    return false;
+  }
   return true;
 }
 
@@ -3197,18 +3204,36 @@ void Image::MaskPrivacy( const unsigned char *p_bitmask, const Rgb pixel_colour 
   const uint8_t pixel_bw_col = pixel_colour & 0xff;
   const Rgb pixel_rgb_col = rgb_convert(pixel_colour,subpixelorder);
 
-  unsigned char *ptr = &buffer[0];
-  unsigned int i = 0;
+  // Skip trailing blocks whose mask bytes are all zero.
+  auto mask_end = [](const uint8_t *top, const uint8_t *bottom, unsigned int end) {
+    const uint64_t zero = 0;
+    while (end >= sizeof(zero)
+           && std::memcmp(top + end - sizeof(zero), &zero, sizeof(zero)) == 0
+           && (!bottom || std::memcmp(bottom + end - sizeof(zero), &zero, sizeof(zero)) == 0)) {
+      end -= sizeof(zero);
+    }
+    return end;
+  };
+
+  const unsigned int pixel_stride = colours;
+  size_t i = 0;
 
   for ( unsigned int y = 0; y < height; y++ ) {
+    const unsigned int mask_width = mask_end(p_bitmask + i, nullptr, width);
+    const size_t mask_limit = i + mask_width;
+    // Re-base the row pointer each iteration: with FFALIGN'd linesize there
+    // may be per-row padding between width*colours and linesize, and a
+    // monotonically-incremented ptr would walk into that padding (and
+    // misaddress subsequent rows).
+    unsigned char *ptr = buffer + y * linesize;
     if ( zm_bytes_per_pixel(imagePixFormat) == 1 ) {
-      for ( unsigned int x = 0; x < width; x++, ptr++ ) {
+      for (; i < mask_limit; ptr++ ) {
         if ( p_bitmask[i] )
           *ptr = pixel_bw_col;
         i++;
       }
     } else if ( zm_is_rgb24(imagePixFormat) ) {
-      for ( unsigned int x = 0; x < width; x++, ptr += colours ) {
+      for (; i < mask_limit; ptr += pixel_stride ) {
         if ( p_bitmask[i] ) {
           RED_PTR_RGBA(ptr) = pixel_r_col;
           GREEN_PTR_RGBA(ptr) = pixel_g_col;
@@ -3217,7 +3242,7 @@ void Image::MaskPrivacy( const unsigned char *p_bitmask, const Rgb pixel_colour 
         i++;
       }
     } else if ( zm_is_rgb32(imagePixFormat) ) {
-      for ( unsigned int x = 0; x < width; x++, ptr += colours ) {
+      for (; i < mask_limit; ptr += pixel_stride ) {
         Rgb *temp_ptr = (Rgb*)ptr;
         if ( p_bitmask[i] )
           *temp_ptr = pixel_rgb_col;
@@ -3227,7 +3252,59 @@ void Image::MaskPrivacy( const unsigned char *p_bitmask, const Rgb pixel_colour 
       Panic("MaskPrivacy called with unexpected colours: %d", colours);
       return;
     }
+    i += width - mask_width;
   } // end foreach y
+
+  // Planar YUV formats: the loop above masked only the Y plane, leaving the
+  // chroma (U/V) planes intact. Source colour bleeds through the mask
+  // because chroma still carries the original hue — a privacy leak. Set
+  // chroma samples covering any masked Y pixel to the neutral value (128).
+  // For YUV420P chroma is subsampled 2:2; for YUV422P it is 2:1 horizontal.
+  // Use the conservative rule: if any covered Y bit is set in the bitmask,
+  // neutralise the corresponding chroma sample.
+  const bool planar_420 = zm_is_yuv420(imagePixFormat);
+  const bool planar_422 = (imagePixFormat == AV_PIX_FMT_YUV422P
+                           || imagePixFormat == AV_PIX_FMT_YUVJ422P);
+  if (planar_420 || planar_422) {
+    uint8_t *plane_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int plane_linesizes[4] = {0, 0, 0, 0};
+    int fill_size = av_image_fill_arrays(plane_ptrs, plane_linesizes, buffer,
+                                         imagePixFormat, width, height, 32);
+    if (fill_size < 0 || !plane_ptrs[1] || !plane_ptrs[2]) {
+      Warning("MaskPrivacy: av_image_fill_arrays failed for %s; chroma not masked",
+              av_get_pix_fmt_name(imagePixFormat));
+      return;
+    }
+    // Chroma plane dimensions use ceiling division so an odd width/height
+    // doesn't drop the last chroma column/row — that would leave a strip
+    // along the right/bottom edge with original colour bleeding through
+    // the privacy mask.
+    const unsigned int c_height = planar_420 ? (height + 1) / 2 : height;
+    const int u_stride = plane_linesizes[1];
+    const int v_stride = plane_linesizes[2];
+    uint8_t *u_plane = plane_ptrs[1];
+    uint8_t *v_plane = plane_ptrs[2];
+
+    for (unsigned int cy = 0; cy < c_height; cy++) {
+      const uint8_t *top = p_bitmask + (planar_420 ? cy * 2 : cy) * width;
+      const uint8_t *bottom = planar_420 && cy * 2 + 1 < height ? top + width : nullptr;
+      const unsigned int c_width = (mask_end(top, bottom, width) + 1) / 2;
+      for (unsigned int cx = 0; cx < c_width; cx++) {
+        const unsigned int y_x0 = cx * 2;
+        const unsigned int y_x1 = y_x0 + 1;
+        bool mask_hit = top[y_x0]
+                     || (y_x1 < width && top[y_x1]);
+        if (!mask_hit && bottom) {
+          mask_hit = bottom[y_x0]
+                  || (y_x1 < width && bottom[y_x1]);
+        }
+        if (mask_hit) {
+          u_plane[cy * u_stride + cx] = 128;
+          v_plane[cy * v_stride + cx] = 128;
+        }
+      }
+    }
+  }
 }
 
 /* RGB32 compatible: complete */

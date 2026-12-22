@@ -17,6 +17,28 @@ function streamErrorIsFatal(reason) {
   return reason == 'no_socket';
 }
 
+/* The Scale select can hold fit_to_width or a maximum size such as 640px.
+ * Turn either into a size in pixels, like the watch view does.
+ */
+function monitorStreamIsNamedScale(scale) {
+  return (scale == 'fit_to_width') || /^\d+px$/.test(scale);
+}
+
+function monitorStreamNamedScaleSize(scale, baseWidth, baseHeight, fit) {
+  let width;
+  if (scale == 'fit_to_width') {
+    width = fit.width;
+  } else if (baseWidth / baseHeight > 1) {
+    width = Math.min(parseInt(scale), fit.width);
+  } else {
+    width = Math.min(parseInt(scale), fit.height) * baseWidth / baseHeight;
+  }
+  return {
+    width: Math.round(width),
+    height: Math.round(width * baseHeight / baseWidth)
+  };
+}
+
 function MonitorStream(monitorData) {
   this.id = monitorData.id;
   this.name = monitorData.name;
@@ -140,6 +162,7 @@ function MonitorStream(monitorData) {
   this.buttons = {}; // index by name
   this.setButton = function(name, element) {
     this.buttons[name] = element;
+    if (name === 'analyseBtn') this.updateAnalyseBtn();
   };
   this.gridstack = null;
   this.setGridStack = function(gs) {
@@ -418,6 +441,15 @@ function MonitorStream(monitorData) {
       return;
     }
 
+    if (monitorStreamIsNamedScale(newscale)) {
+      const fit = scaleToFit(this.width, this.height, $j(stream), $j(this.bottomElement), $j('#wrapperMonitor'));
+      if (fit) {
+        const size = monitorStreamNamedScaleSize(newscale, this.width, this.height, fit);
+        width = size.width+'px';
+        height = size.height+'px';
+      }
+    }
+
     if (((newscale == '0') || (newscale == 0) || (newscale=='auto')) && (width=='auto' || !width)) {
       if (!this.bottomElement) {
         if (param.scaleImg) {
@@ -502,6 +534,15 @@ function MonitorStream(monitorData) {
       return;
     }
     const stream_frame = $j('#monitor'+this.id);
+    if (monitorStreamIsNamedScale(newscale)) {
+      const fit = scaleToFit(this.width, this.height, $j(stream), $j(this.bottomElement), $j('#wrapperMonitor'));
+      if (fit) {
+        const size = monitorStreamNamedScaleSize(newscale, this.width, this.height, fit);
+        newscale = Math.round(size.width / this.width * 100);
+      } else {
+        newscale = 100;
+      }
+    }
     if (!newscale) {
       newscale = parseInt(100*parseInt(stream_frame.width())/this.width);
     }
@@ -528,7 +569,8 @@ function MonitorStream(monitorData) {
           if (-1 != stream.src.search('connkey') && -1 != stream.src.search('mode=single')) {
             this.streamCommand(CMD_QUIT);
           }
-          console.log("Changing src from " + stream.src + " to " + newSrc + 'refresh timeout:' + statusRefreshTimeout);
+          // The URL carries the auth credential, so it is not logged
+          console.log('Changing scale to ' + newscale + ', refresh timeout: ' + statusRefreshTimeout);
           stream.src = '';
           stream.src = newSrc;
           this.streamCmdTimer = setInterval(this.streamCmdQuery.bind(this), statusRefreshTimeout);
@@ -963,7 +1005,6 @@ function MonitorStream(monitorData) {
     this.streamCmdTimer = clearInterval(this.streamCmdTimer);
     // A pending reconnect would otherwise start a new zms on the stopped stream.
     this.authRefreshTimer = clearTimeout(this.authRefreshTimer);
-    this.mediaStream = this.audioTrack = this.videoTrack = null;
 
     if (-1 !== this.activePlayer.indexOf('zms')) {
       // Icon: My current thought is to just tell zms to stop. Don't go to single.
@@ -1023,6 +1064,9 @@ function MonitorStream(monitorData) {
       stream.srcObject = null;
     }
     this.mediaStream = this.audioTrack = this.videoTrack = null;
+    this.audioPossible = false;
+    // The montage toolbar control follows what is still playing
+    if (typeof updateMontageGlobalVolumeControls === 'function') updateMontageGlobalVolumeControls();
 
     // ZMS MJPEG uses <img>, which doesn't implement pause() or load()
     stream.pause?.();
@@ -1194,6 +1238,7 @@ function MonitorStream(monitorData) {
   this.play = function() {
     if ((this.activePlayer) && (-1 !== this.activePlayer.indexOf('go2rtc'))) {
       this.element.play(); // go2rtc player will handle mute
+      clearInterval(this.statusCmdTimer);
       this.statusCmdTimer = setInterval(this.statusCmdQuery.bind(this), statusRefreshTimeout);
     } else if ((this.activePlayer) && (-1 !== this.activePlayer.indexOf('rtsp2web'))) {
       /* HLS does not have "src", WebRTC and MSE have "src" */
@@ -1205,6 +1250,7 @@ function MonitorStream(monitorData) {
           console.warn(er);
         }
       });
+      clearInterval(this.statusCmdTimer);
       this.statusCmdTimer = setInterval(this.statusCmdQuery.bind(this), statusRefreshTimeout);
     } else if ((-1 !== this.activePlayer.indexOf('zms')) && this.connKey) {
       this.streamCommand(CMD_PLAY);
@@ -1214,6 +1260,7 @@ function MonitorStream(monitorData) {
       } else {
         console.log('The "Play" method cannot be called on the element', this.element);
       }
+      clearInterval(this.statusCmdTimer);
       this.statusCmdTimer = setInterval(this.statusCmdQuery.bind(this), statusRefreshTimeout);
     }
     if (this.audioMotion && this.audioMotion.init) this.audioMotion.init();
@@ -1586,7 +1633,7 @@ function MonitorStream(monitorData) {
             if (this.onplay) this.onplay();
           } // end if paused or delayed
 
-          if ((this.status.scale !== undefined) && (this.status.scale !== undefined) && (this.status.scale != this.scale)) {
+          if ((this.status.scale !== undefined) && !monitorStreamIsNamedScale(this.scale) && (this.status.scale != this.scale)) {
             if (this.status.scale != 0) {
               console.log("Stream not scaled on "+this.id+", re-applying want:", this.scale, "current:", this.status.scale);
               this.streamCommand({command: CMD_SCALE, scale: this.scale});
@@ -1647,32 +1694,12 @@ function MonitorStream(monitorData) {
 
         // Update analyse_frames and button to reflect what zms is actually sending
         if (streamStatus.analysisimage !== undefined) {
-          const got_analysis = !!streamStatus.analysisimage;
-          if (this.analyse_frames != got_analysis) {
-            console.log('Analysis image state changed: requested=' + this.analyse_frames + ' actual=' + got_analysis);
-            this.analyse_frames = got_analysis;
-            if ('analyseBtn' in this.buttons) {
-              if (got_analysis) {
-                this.buttons.analyseBtn.addClass('btn-primary');
-                this.buttons.analyseBtn.removeClass('btn-secondary');
-                if (typeof translate !== 'undefined') {
-                  this.buttons.analyseBtn.prop('title', translate['Showing Analysis']);
-                }
-              } else {
-                this.buttons.analyseBtn.removeClass('btn-primary');
-                this.buttons.analyseBtn.addClass('btn-secondary');
-                if (typeof translate !== 'undefined') {
-                  this.buttons.analyseBtn.prop('title', translate['Not Showing Analysis']);
-                }
-              }
-            }
-          }
+          this.analyse_frames = !!streamStatus.analysisimage;
         }
+        this.updateAnalyseBtn();
 
         // Don't reload the stream because it causes annoying flickering. Wait until the stream breaks.
-        if (zmAuth.update(this.status)) {
-          console.log("Changed auth to " + zmAuth.hash);
-        }
+        zmAuth.update(this.status);
       } // end if has state
 
       if (this.started && !this.streamCmdTimer) {
@@ -1703,7 +1730,7 @@ function MonitorStream(monitorData) {
 
       // Try to reload the image stream.
       let src = stream.src;
-      console.log('Reloading stream: ' + src);
+      console.log('Reloading stream for monitor ' + this.id);
       /* Make the old zms exit before we stop being able to address it.  Once
        * the connkey is replaced nothing can reach the old process, so if it
        * missed SIGPIPE it would linger and keep streaming forever.
@@ -1795,9 +1822,7 @@ function MonitorStream(monitorData) {
       this.setAlarmState(monitor.Status);
 
       // Don't reload the stream because it causes annoying flickering. Wait until the stream breaks.
-      if (zmAuth.update(respObj)) {
-        console.log("Changed auth to " + zmAuth.hash);
-      }
+      zmAuth.update(respObj);
     } else {
       checkStreamForErrors('getStatusCmdResponse', respObj);
     }
@@ -1998,15 +2023,32 @@ function MonitorStream(monitorData) {
     };
   }
   this.analyse_frames = false;
+  this.updateAnalyseBtn = function() {
+    const btn = this.buttons.analyseBtn;
+    if (!btn) return;
+    const isZms = (this.activePlayer && this.activePlayer.indexOf('zms') !== -1);
+    const canAnalyse = isZms && (this.status.analysing !== ANALYSING_NONE);
+    btn.prop('disabled', !canAnalyse);
+    btn.toggleClass('unavail', !canAnalyse);
+    const isActive = canAnalyse && this.analyse_frames;
+    btn.toggleClass('active', isActive);
+    btn.toggleClass('inactive', canAnalyse && !this.analyse_frames);
+    if (typeof translate !== 'undefined') {
+      btn.prop('title', translate[isActive ? 'Showing Analysis' : 'Show Analysis']);
+    }
+  };
+
   this.show_analyse_frames = function(toggle) {
+    this.analyse_frames = toggle;
     const streamImage = this.getElement();
-    if (streamImage.nodeName == 'IMG') {
-      this.analyse_frames = toggle;
+    if (streamImage && streamImage.nodeName == 'IMG') {
       this.streamCmdParms.command = this.analyse_frames ? CMD_ANALYZE_ON : CMD_ANALYZE_OFF;
       this.streamCmdReq(this.streamCmdParms);
-    } else {
+    } else if (this.activePlayer) {
+      this.analyse_frames = false;
       console.log("Not streaming from zms, can't show analysis frames");
     }
+    this.updateAnalyseBtn();
   };
 
   this.setMaxFPS = function(maxfps) {
@@ -2109,6 +2151,12 @@ function MonitorStream(monitorData) {
       webrtcUrl.protocol = (url.protocol=='https:') ? 'wss:' : 'ws';
       webrtcUrl.pathname += "/ws";
       webrtcUrl.search = 'src=' + streamName;
+      // Browsers reject a WebSocket URL that carries credentials -- the WebSocket
+      // constructor throws "URL contains embedded credentials" and never connects --
+      // so drop any userinfo that ZM_GO2RTC_PATH carried through go2rtcApiUrl(). The
+      // credentials are for zmc; the browser is authorised by the web server instead.
+      webrtcUrl.username = '';
+      webrtcUrl.password = '';
       if (!this.isActive) {
         this.kill();
         return;
@@ -2140,6 +2188,7 @@ function MonitorStream(monitorData) {
 
       if (typeof observerMontage !== 'undefined') observerMontage.observe(stream);
       this.activePlayer = 'go2rtc';
+      this.updateAnalyseBtn();
     } else {
       alert("ZM_GO2RTC_PATH is empty. Go to Options->System and set ZM_GO2RTC_PATH accordingly.");
     }
@@ -2154,7 +2203,7 @@ function MonitorStream(monitorData) {
       stream.setAttribute("autoplay", "");
       stream.setAttribute("muted", this.muted);
       stream.setAttribute("playsinline", "");
-      const url = new URL(ZM_RTSP2WEB_PATH);
+      const url = rtsp2webUrl(ZM_RTSP2WEB_PATH, '/');
       const useSSL = (url.protocol == 'https:');
 
       const video_el = this.getAVStream();
@@ -2269,6 +2318,7 @@ function MonitorStream(monitorData) {
         startRTSP2WebPlay(stream, webrtcUrl.href, this);
         this.activePlayer = 'rtsp2web_webrtc';
       }
+      this.updateAnalyseBtn();
       clearInterval(this.statusCmdTimer); // Fix for issues in Chromium when quickly hiding/showing a page. Doesn't clear statusCmdTimer when minimizing a page https://stackoverflow.com/questions/9501813/clearinterval-not-working
       this.statusCmdTimer = setInterval(this.statusCmdQuery.bind(this), statusRefreshTimeout);
       this.started = true;
@@ -2332,6 +2382,7 @@ function MonitorStream(monitorData) {
     this.started = true;
     this.handlerEventListener['killStream'] = this.streamListenerBind();
     this.activePlayer = 'janus';
+    this.updateAnalyseBtn();
     this.updateStreamInfo('Janus', 'loading');
   };
 
@@ -2463,6 +2514,7 @@ function MonitorStream(monitorData) {
     this.started = true;
     this.handlerEventListener['killStream'] = this.streamListenerBind();
     this.activePlayer = 'zms';
+    this.updateAnalyseBtn();
     this.stoppedPlayer = '';
     this.updateStreamInfo('ZMS MJPEG');
     hideAudioMotion(this.id);
@@ -2553,6 +2605,17 @@ function MonitorStream(monitorData) {
 
   this.streamErrorRegistration = function(fatal = false) {
     const currentPlayer = this.player;
+    // Go2RTC Auto is plain 'go2rtc' until a mode reports itself, and no name
+    // below is contained in it. Count the error against every go2rtc mode, or
+    // a failure before the mode is known never reaches the limit.
+    if (currentPlayer === 'go2rtc') {
+      for (const key in this.playerPriority) {
+        if (this.playerPriority[key]['name'].indexOf('go2rtc') === 0) {
+          this.playerPriority[key]['countErrors'] = parseInt(this.playerPriority[key]['countErrors'], 10) + (fatal ? this.limitCountErrors : 1);
+        }
+      }
+      return;
+    }
     for (const key in this.playerPriority) {
       if (-1 !== currentPlayer.indexOf(this.playerPriority[key]['name'])) {
         this.playerPriority[key]['countErrors'] = parseInt(this.playerPriority[key]['countErrors'], 10) + (fatal ? this.limitCountErrors : 1);
@@ -2564,6 +2627,14 @@ function MonitorStream(monitorData) {
   this.getCountStreamErrors = function(player) {
     if (!player) return 0;
     let countErrors = 0;
+    if (player === 'go2rtc') {
+      for (const key in this.playerPriority) {
+        if (this.playerPriority[key]['name'].indexOf('go2rtc') === 0) {
+          countErrors = Math.max(countErrors, parseInt(this.playerPriority[key]['countErrors'], 10));
+        }
+      }
+      return countErrors;
+    }
     for (const key in this.playerPriority) {
       if (-1 !== player.indexOf(this.playerPriority[key]['name'])) {
         countErrors = parseInt(this.playerPriority[key]['countErrors'], 10);

@@ -19,7 +19,7 @@ class ZonesController extends AppController {
     parent::beforeFilter();
 
     global $user;
-    $canView = (!$user) || ($user->Monitors() != 'None');
+    $canView = (!$user) || $user->canView('Monitors');
     if ( !$canView ) {
       throw new UnauthorizedException(__('Insufficient Privileges'));
       return;
@@ -36,14 +36,14 @@ class ZonesController extends AppController {
     return $zone['Zone']['MonitorId'];
   }
 
-  // The MonitorId given in request data, if any.
+  // The MonitorId given in request data, if any, read the way save() will read it:
+  // an empty Zone makes save() take the top-level fields.
   private function requestMonitorId() {
-    $data = $this->request->data;
-    if (isset($data['Zone']) and is_array($data['Zone'])) $data = $data['Zone'];
-    if (!isset($data['MonitorId'])) return null;
+    $monitorId = $this->requestField('Zone', 'MonitorId');
+    if ($monitorId === null) return null;
     // An array or object here would be checked as a made-up monitor and then saved as the zone's MonitorId.
-    if (!is_scalar($data['MonitorId'])) throw new BadRequestException(__('MonitorId must be a number'));
-    return $data['MonitorId'];
+    if (!is_scalar($monitorId)) throw new BadRequestException(__('MonitorId must be a number'));
+    return $monitorId;
   }
 
   // Find all zones which belong to a MonitorId
@@ -130,7 +130,7 @@ class ZonesController extends AppController {
     }
 
     global $user;
-    $canEdit = (!$user) || $user->Monitors() == 'Edit' || $user->Monitors() == 'Create';
+    $canEdit = (!$user) || $user->canEdit('Monitors');
     if ( !$canEdit ) {
       throw new UnauthorizedException(__('Insufficient Privileges'));
       return;
@@ -186,7 +186,7 @@ class ZonesController extends AppController {
     $message = '';
     if ( $this->request->is(array('post', 'put')) ) {
       global $user;
-      $canEdit = (!$user) || $user->Monitors() == 'Edit' || $user->Monitors() == 'Create';
+      $canEdit = (!$user) || $user->canEdit('Monitors');
       if ( !$canEdit ) {
         throw new UnauthorizedException(__('Insufficient Privileges'));
         return;
@@ -231,7 +231,7 @@ class ZonesController extends AppController {
     }
     $this->request->allowMethod('post', 'delete');
     global $user;
-    $canEdit = (!$user) || $user->Monitors() == 'Edit' || $user->Monitors() == 'Create';
+    $canEdit = (!$user) || $user->canEdit('Monitors');
     if ( !$canEdit ) {
       throw new UnauthorizedException(__('Insufficient Privileges'));
       return;

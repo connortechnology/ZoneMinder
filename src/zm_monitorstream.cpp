@@ -507,7 +507,9 @@ bool MonitorStream::sendFrame(Image *image, SystemTimePoint timestamp) {
       (0 > fprintf(stdout, "Content-Length: %zu\r\nX-Timestamp: %.6f\r\n\r\n",
                    img_buffer_size, std::chrono::duration_cast<FPSeconds>(timestamp.time_since_epoch()).count()))
       ||
-      (fwrite(img_buffer, img_buffer_size, 1, stdout) != 1)
+      // fwrite of 0 bytes returns 0, so an empty part (a JPEG that did not fit)
+      // would read as a failed write and end the stream.
+      (img_buffer_size && fwrite(img_buffer, img_buffer_size, 1, stdout) != 1)
     ) {
       // If the browser disconnected, SIGPIPE (handled by zm_pipe_handler in
       // zms) sets zm_terminate; the fwrite above also returned an error with

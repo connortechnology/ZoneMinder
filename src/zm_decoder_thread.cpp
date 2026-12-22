@@ -3,6 +3,7 @@
 #include "zm_monitor.h"
 #include "zm_signal.h"
 #include "zm_time.h"
+#include "zm_utils.h"
 
 #define AI_IN_DECODE 0
 
@@ -13,7 +14,7 @@
 DecoderThread::DecoderThread(Monitor *monitor) :
   monitor_(monitor), terminate_(false), avg_send_us_(0), send_count_(0) {
   thread_ = std::thread(&DecoderThread::Run, this);
-  set_cpu_affinity(thread_);
+  if (monitor_->CPUAffinity()) PinToCaptureCpuSet(thread_);
 }
 
 DecoderThread::~DecoderThread() {
@@ -26,7 +27,7 @@ void DecoderThread::Start() {
   if (thread_.joinable()) thread_.join();
   terminate_ = false;
   thread_ = std::thread(&DecoderThread::Run, this);
-  set_cpu_affinity(thread_);
+  if (monitor_->CPUAffinity()) PinToCaptureCpuSet(thread_);
 }
 
 void DecoderThread::Stop() {

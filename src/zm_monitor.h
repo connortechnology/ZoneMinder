@@ -90,6 +90,7 @@ class MonitorLinkExpression;
 // creates later are not world-writable.
 int OpenMonitorMapFile(const char *path, bool create);
 class StreamSocket;
+class SecondaryStream;
 
 // Structure to hold per-class AI detection settings
 struct AIDetectionSetting {
@@ -513,7 +514,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
 #if HAVE_LIBCURL
    private:
     Monitor *parent;
-    bool alarmed;
+    std::atomic<bool> alarmed;
     bool healthy;
     std::string last_topic;
     std::string last_value;
@@ -533,7 +534,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
     int API_Connect();
     void WaitForMessage();
     int start();
-    bool isAlarmed() const { return alarmed; };
+    bool isAlarmed() const { return alarmed.load(std::memory_order_acquire); };
     bool isHealthy() const { return healthy; };
     void setNotes(Event::StringSet &noteSet) { SetNoteSet(noteSet); };
 #else
@@ -705,6 +706,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   StreamChannelOption stream_channel;      // Which stream source to use: Restream, CameraDirectPrimary, or CameraDirectSecondary
   bool            Go2RTC_enabled;     // Whether we set the h264/h265 stream up on Go2RTC
   bool            Go2RTC_disable_backchannel;
+  bool            cpu_affinity;       // Pin this monitor's worker threads to the capture CPU's cache set
   bool            janus_enabled;      // Whether we set the h264/h265 stream up on janus
   bool            janus_audio_enabled;      // Whether we tell Janus to try to include audio.
   std::string     janus_profile_override;   // The Profile-ID to force the stream to use.
@@ -896,7 +898,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   // unthrottled would put one lock per monitor per second on the pool for a
   // figure that moves with session opens, not with frames.
   static constexpr Seconds kCardUsageSampleInterval{30};
-  SystemTimePoint last_card_usage_sample_;
+  TimePoint last_card_usage_sample_;
   int last_fps_report_count;  // capture_image_count when the fps line was last logged
   bool fps_reported;          // whether an fps line has been logged since connect
   // Written by the analysis thread, read by UpdateFPS on the capture thread.
@@ -906,7 +908,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   int        first_alarm_count;
   int        last_alarm_count;
   int        pre_alarm_count_ = 0;     // Alarmed frames seen while in PREALARM
-  int64_t    last_section_sec_ = -1;   // Timestamp (s) of the previous packet, for CLOSE_TIME
+  int64_t    event_section_sec_ = -1;  // Timestamp (s) of the packet that opened event, for CLOSE_TIME
   std::string alarm_cause_;  // Cause of the alarm in progress, for events reopened mid-alarm
   bool       last_signal;
   // Capture assumes signal on the first packet after connect() cleared it,
@@ -916,12 +918,14 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   int        buffer_count;
   State      state;
   SystemTimePoint start_time;
-  SystemTimePoint last_fps_time;
+  // FPS and status intervals are measured on the steady clock: a wall clock
+  // step (NTP or manual) must not freeze or skew the rate calculation.
+  TimePoint last_fps_time;
   // How often each monitor writes its row of Monitor_Status, and the width of
   // the window the writes are staggered across (see Monitor::connect).
   static constexpr Seconds kStatusUpdateInterval = Seconds(10);
-  SystemTimePoint last_status_time;
-  SystemTimePoint last_analysis_fps_time;
+  TimePoint last_status_time;
+  TimePoint last_analysis_fps_time;
   SystemTimePoint auto_resume_time;
   unsigned int last_motion_score;
 
@@ -957,6 +961,11 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   int audio_stream_id; // will be filled in PrimeCapture
   // Always-on media output; survives camera reconnects, freed in destructor
   std::unique_ptr<StreamSocket> stream_socket;
+  // SecondPath relayed on a socket of its own (zmc only, and only when
+  // SecondPath is set). The relay is declared after its socket so it is
+  // destroyed first; the destructor also stops it explicitly.
+  std::unique_ptr<StreamSocket> secondary_stream_socket;
+  std::unique_ptr<SecondaryStream> secondary_stream;
   // Current capture health for the stream socket snapshot: 0 = healthy, else
   // the last fault event code, with its message. Guarded by stream_event_mutex
   // because health events come from the capture thread while state_changed
@@ -1307,6 +1316,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   }
   inline bool RTSPServer() const { return rtsp_server; }
   inline bool RecordAudio() const { return record_audio; }
+  inline bool CPUAffinity() const { return cpu_affinity; }
   inline bool WallClockTimestamps() const { return wallclock_timestamps; }
 
   /*
@@ -1375,6 +1385,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   // connect attempt to make startup faults observable. PrimeCapture() calls it
   // too, then adds stream parameters. Producer side only (zmc).
   void StartStreamSocket();
+  void StartSecondaryStream();
   // Emit a capture-fault lifecycle event on the stream socket and update the
   // cached health snapshot. code is one of the kEvent* health codes; a *_failed
   // code sets the snapshot's active fault, a *_restored/_resumed code clears it.
@@ -1529,9 +1540,13 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   // Frames analysis skips between motion detections so that analysis runs at
   // about analysis_fps_limit when the camera captures at capture_fps. Pure.
   static int AnalysisFrameSkip(double capture_fps, double analysis_fps_limit);
-  // True when the section_length boundary lies between two packet timestamps
-  // (whole seconds). prev_sec < 0 means there is no previous packet. Pure.
+  // True when the section_length boundary lies between two timestamps (whole
+  // seconds). prev_sec < 0 means there is no earlier timestamp. Pure.
   static bool TimeSectionCrossed(int64_t prev_sec, int64_t cur_sec, int64_t section_length_sec);
+  // CLOSE_TIME: a section boundary has passed since the packet that opened the
+  // current event. Stays true until the event is replaced, so a boundary
+  // crossed while the event is shorter than min_section_length still closes it.
+  bool TimeSectionEnded(SystemTimePoint now) const;
   // Cause to record when opening an event. Pure.
   static std::string EventCauseForOpen(const std::string &cause, const std::string &alarm_cause, State state);
   // The reference image must be re-seeded when signal returns whenever analysis is on, whatever the recording mode.

@@ -15,6 +15,7 @@ set(TEST_SOURCES
   zm_config.cpp
   zm_db_contention.cpp
   zm_db_contention_live.cpp
+  zm_db_host.cpp
   zm_db_log_queue.cpp
   zm_db_logging_live.cpp
   zm_db_schema.cpp
@@ -28,7 +29,9 @@ set(TEST_SOURCES
   zm_ffmpeg_camera.cpp
   zm_event_hardlink.cpp
   zm_event_score.cpp
+  zm_ffmpeg.cpp
   zm_ffmpeg_avdevice.cpp
+  zm_fifo_debug_format.cpp
   zm_fifo_stream.cpp
   zm_font.cpp
   zm_hwaccel_candidates.cpp
@@ -66,6 +69,7 @@ set(TEST_SOURCES
   zm_packet_y_image.cpp
   zm_monitor_action.cpp
   zm_monitor.cpp
+  zm_monitor_fps_clock.cpp
   zm_monitor_type_label.cpp
   zm_monitor_nozones_warn.cpp
   zm_monitor_signal.cpp
@@ -99,6 +103,7 @@ set(TEST_SOURCES
   zm_poly.cpp
   zm_quadra.cpp
   zm_poll_thread.cpp
+  zm_secondary_stream.cpp
   zm_stream_socket.cpp
   zm_stream_socket_bench.cpp
   zm_stream_socket_client.cpp
@@ -113,6 +118,7 @@ set(TEST_SOURCES
   zm_user_group.cpp
   zm_remote_camera.cpp
   zm_remote_camera_response_cap.cpp
+  zm_remote_camera_stall.cpp
   zm_uri.cpp
   zm_utils.cpp
   zm_mem_utils.cpp
@@ -131,6 +137,7 @@ set(TEST_SOURCES
   zm_zone_percent.cpp
   zm_zone_scoring.cpp
   zm_zone_load_row.cpp
+  zm_zma_main.cpp
   zm_image_linesize.cpp
   zm_image_blend.cpp
   zm_image_delta.cpp
@@ -140,6 +147,7 @@ set(TEST_SOURCES
   zm_logger_reload.cpp
   zm_ffmpeg_camera.cpp
   zm_ffmpeg_codec_tag.cpp
+  zm_ffmpeg_decoder.cpp
   zm_ffmpeg_fallback.cpp
   zm_ffmpeg_options.cpp
   zm_ffmpeg_option_number.cpp
@@ -150,12 +158,14 @@ set(TEST_SOURCES
   zm_integration_urls.cpp
   zm_janus_ids.cpp
   zm_janus_refresh.cpp
+  zm_janus_errors.cpp
   zm_rtsp2web_check.cpp
   zm_local_camera.cpp
   zm_libvnc_loader.cpp
   zm_restream_user_missing.cpp
   zm_stream_manager_json.cpp
-  zm_storage_fallback.cpp)
+  zm_storage_fallback.cpp
+  zm_zone_blobs.cpp)
 
 if(ZM_CUDA)
   list(APPEND TEST_SOURCES zm_cuda_motion.cpp zm_cuda_zone_parity.cpp)

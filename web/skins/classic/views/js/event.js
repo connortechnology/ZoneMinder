@@ -81,6 +81,12 @@ $j(document).on("keydown", "", function(e) {
           $j("#eventDetailSaveBtn").click();
         }
       } else if (e.key === "Escape") {
+        // Modals emitted with data-keyboard="false", such as the event edit
+        // modal, refuse keyboard dismissal. Escape here must not override
+        // that and throw away what was typed.
+        const modal = (e.target && e.target.closest && e.target.closest('.modal')) ||
+          (document.querySelector && document.querySelector('.modal.show'));
+        if (modal && modal.getAttribute('data-keyboard') === 'false') return;
         $j(".modal").modal('hide');
       } else {
         console.log('Modal is visible: key not implemented: ', e.key, '  keyCode: ', e.keyCode);
@@ -156,7 +162,7 @@ function vjsReplay() {
           streamNext(true);
           return;
         }
-        const endTime = Date.parse(eventData.EndDateTime);
+        const endTime = Date.parse(String(eventData.EndDateTime).replace(' ', 'T'));
         if (isNaN(endTime)) {
           console.error('Got no date from ', eventData);
           streamNext(true);
@@ -211,12 +217,13 @@ function setAlarmCues(data) {
 }
 
 function renderAlarmCues(containerEl) {
-  const event_length = (!cueFrames.length || (eventData.Length > cueFrames[cueFrames.length - 1].Delta)) ? eventData.Length : cueFrames[cueFrames.length - 1].Delta;
+  // Length and Delta are decimal columns, sent as text: compare them as numbers.
+  const event_length = (!cueFrames.length || (parseFloat(eventData.Length) > parseFloat(cueFrames[cueFrames.length - 1].Delta))) ? eventData.Length : cueFrames[cueFrames.length - 1].Delta;
   const width = containerEl.width();
 
   const label_count = 10;
   const label_seconds = parseFloat(event_length / label_count);
-  const date = new Date(eventData.StartDateTime);
+  const date = new Date(String(eventData.StartDateTime).replace(' ', 'T'));
   const labels = [];
   for (let i = 0; i < label_count; i += 1) {
     labels.push({t: i * label_seconds, text: date.toLocaleTimeString()});
@@ -515,7 +522,7 @@ function getCmdResponse(respObj, respText) {
     streamPlay();
   }
   $j('#progressValue').html(secsToTime(parseInt(streamStatus.progress)));
-  var clockTime = new Date(eventData.StartDateTime);
+  var clockTime = new Date(String(eventData.StartDateTime).replace(' ', 'T'));
   clockTime.setTime(clockTime.getTime() + (streamStatus.progress * 1000));
   $j('#currentTimeValue').html(clockTime.toLocaleTimeString());
   //$j('#zoomValue').html(streamStatus.zoom);
@@ -540,9 +547,7 @@ function getCmdResponse(respObj, respText) {
     updateProgressBar();
   }
 
-  if (zmAuth.update(streamStatus)) {
-    console.log("Changed auth to " + zmAuth.hash);
-  }
+  zmAuth.update(streamStatus);
 } // end function getCmdResponse( respObj, respText )
 
 function pauseClicked() {
@@ -1030,7 +1035,7 @@ function getEventResponse(respObj, respText) {
     addVideoTimingTrack(vid, LabelFormat, eventData.MonitorName, eventData.Length, eventData.StartDateTime);
     CurEventDefVideoPath = null;
     $j('#modeValue').html('Replay');
-    $j('#rate').val('100');
+    $j('select[name="rate"]').val('100');
     //vjsPanZoom('zoomOut');
   } else {
     zmsEventChanged(previousEvent);
@@ -1099,8 +1104,8 @@ function getNearEventsResponse(respObj, respText) {
   }
   prevEventId = parseInt(respObj.nearevents.PrevEventId);
   nextEventId = parseInt(respObj.nearevents.NextEventId);
-  prevEventStartTime = Date.parse(respObj.nearevents.PrevEventStartTime);
-  nextEventStartTime = Date.parse(respObj.nearevents.NextEventStartTime);
+  prevEventStartTime = Date.parse(String(respObj.nearevents.PrevEventStartTime).replace(' ', 'T'));
+  nextEventStartTime = Date.parse(String(respObj.nearevents.NextEventStartTime).replace(' ', 'T'));
   PrevEventDefVideoPath = respObj.nearevents.PrevEventDefVideoPath;
   NextEventDefVideoPath = respObj.nearevents.NextEventDefVideoPath;
 
@@ -1247,16 +1252,17 @@ function updateProgressBar() {
     if (videoDuration && isFinite(videoDuration) && videoDuration > parseFloat(eventData.Length)) {
       eventData.Length = videoDuration;
     }
-    var progressDate = new Date(eventData.StartDateTime);
+    var progressDate = new Date(String(eventData.StartDateTime).replace(' ', 'T'));
     progressDate.setTime(progressDate.getTime() + (currentTime * 1000));
   } else {
     if (!streamStatus) return;
     var currentTime = streamStatus.progress;
-    var progressDate = new Date(eventData.StartDateTime);
+    var progressDate = new Date(String(eventData.StartDateTime).replace(' ', 'T'));
     progressDate.setTime(progressDate.getTime() + (streamStatus.progress*1000));
   }
   const progressBox = $j("#progressBox");
-  let curWidth = (currentTime / parseFloat(eventData.Length)) * 100;
+  const eventLength = parseFloat(eventData.Length);
+  let curWidth = (eventLength > 0) ? (currentTime / eventLength) * 100 : 0;
   if (curWidth > 100) curWidth = 100;
 
   progressBox.css('width', curWidth + '%');
@@ -1318,7 +1324,7 @@ function progressBarNav() {
     if (x<0) x=0;
     const seekTime = (x / $j('#progressBar').width()) * parseFloat(eventData.Length);
 
-    const date = new Date(eventData.StartDateTime);
+    const date = new Date(String(eventData.StartDateTime).replace(' ', 'T'));
     date.setTime(date.getTime() + (seekTime*1000));
     console.log("mouseovered at ", x, seekTime, date.toLocaleTimeString(), "from pageX", e.pageX, "offsetleft", $j(this).offset().left );
 
@@ -1343,7 +1349,7 @@ function progressBarNav() {
 
     const indicator = document.getElementById('indicator');
 
-    const date = new Date(eventData.StartDateTime);
+    const date = new Date(String(eventData.StartDateTime).replace(' ', 'T'));
     date.setTime(date.getTime() + (seekTime*1000));
 
     indicator.innerHTML = indicatorText(date, seekTime);
@@ -1594,6 +1600,11 @@ function getStat() {
         break;
       case 'DiskSpace':
         // The page prints a formatted size; the status request answers with bytes.
+        // A new event has no size yet, so leave the cell empty rather than "null on <storage>".
+        if (eventData[key] == null) {
+          tdString = '';
+          break;
+        }
         tdString = escapeHTML(/^\d+$/.test(String(eventData[key])) ? human_filesize(parseInt(eventData[key])) : eventData[key]) + ' on ' + escapeHTML(eventData['Storage']);
         break;
       case 'Path':
@@ -1673,6 +1684,70 @@ function onStatsResize(vidWidth) {
   }
 }
 
+// Poll zms for the progress box and time display, and hook up clicks on the stream.
+function startZmsPlayback() {
+  // Other paths clear this interval without resetting it, so always restart it.
+  clearInterval(streamCmdInterval);
+  streamCmdInterval = setInterval(streamQuery, streamTimeout); //Timeout is refresh rate for progressBox and time display
+  if (canStreamNative) {
+    if (!$j('#videoFeed')) {
+      console.log('No element with id tag videoFeed found.');
+    } else {
+      let streamImg = $j('#videoFeed img');
+      if (!streamImg) {
+        streamImg = $j('#videoFeed object');
+      }
+      const observedObject = panZoomEnabled ? 'body' : streamImg;
+      $j(observedObject).click(function(event) {
+        handleClick(event);
+      });
+      $j(streamImg).mousemove(function(event) {
+        handleMove(event);
+      });
+    }
+  }
+}
+
+// The zms <img> showed its first frame. A command sent before zms was listening
+// (the first query, or changeScale()'s scale) answers no_socket, which sets
+// zmsBroke and makes streamQuery() stop polling; zms is up now, so resume it.
+function zmsStreamReady() {
+  if (vid || !zmsBroke) return;
+  zmsBroke = false;
+  clearInterval(streamCmdInterval);
+  streamCmdInterval = setInterval(streamQuery, streamTimeout);
+}
+
+// codec=auto picked the native player, but it could not play this finished event
+// (canPlayType() said "maybe"). Play it through zms instead, as the page would
+// have if the probe had said no.
+function switchToZmsPlayer() {
+  // A reverse rate drives the native player from intervalRewind; with vid gone each
+  // tick would throw, and zms controls never stop that timer.
+  stopRewind();
+  // Start zms at 1x. Its URL carries the rate PHP rendered the page with (from
+  // the request or the zmEventRate cookie), which the native player may have
+  // moved away from since; set the URL, the control and the cookie alike.
+  zmPlayerData.zmsImgSrc = EventStream.withZmsRate(zmPlayerData.zmsImgSrc, 100);
+  $j('select[name="rate"]').val(100);
+  setCookie('zmEventRate', 100);
+  // The native player may have read this file's frame size before it failed.
+  // zms moves on to other events by itself, and changeScale() prefers this
+  // size over eventData's, so a next event of another resolution would be
+  // sized as this one. zms is sized from eventData, as when it is chosen at load.
+  realEventWidth = 0;
+  realEventHeight = 0;
+  vid = null;
+  EventStream.buildZmsImg(zmPlayerData, eventData);
+  $j('#streamQualityControl').show();
+  $j('#fps').show();
+  // The native player may have paused first (autoplay blocked), which labelled the
+  // mode Paused. zms starts in replay, and nothing on its path sets the label back.
+  $j('#modeValue').html('Replay');
+  startZmsPlayback();
+  changeScale();
+}
+
 function initPage() {
   zmsHints = ZM_EventZmsHints.create();
   const stream = document.getElementById('videoFeedStream' + domMonitorId());
@@ -1696,8 +1771,29 @@ function initPage() {
   } else {
     showEventStats(true);
   }
-  if (eventData.DefaultVideo) {
-    canPlayCodec(eventData.DefaultVideo);
+  // codec=auto rendered no player (event.php) — choose one now based on whether
+  // this browser can natively decode the recording's codec. Build it before the
+  // #videoobj lookup below so the existing native/zms setup runs unchanged. vid
+  // must be assigned synchronously here: it is the dispatch switch for every
+  // control (play/seek/rate/...). autoChosePlayer also tells the changeScale()
+  // guard below to size an auto-built native player, which the DOMContentLoaded
+  // sizer could not (it ran before this built the <video>).
+  let autoChosePlayer = false;
+  if (typeof eventCodec !== 'undefined' && eventCodec === 'auto'
+      && typeof EventStream !== 'undefined'
+      && typeof zmPlayerData !== 'undefined' && zmPlayerData
+      && !document.getElementById('videoobj') && !document.getElementById('evtStream')) {
+    autoChosePlayer = true;
+    // With Scale=Auto the placeholder set the cell's height until it went.
+    EventStream.onPlaceholderRemoved = changeScale;
+    EventStream.onZmsReady = zmsStreamReady;
+    const choice = EventStream.chooseEventPlayer(zmPlayerData, eventData, switchToZmsPlayer);
+    if (choice.mode === 'video') {
+      vid = choice.vid;
+      // The native player replaces the zms-form controls event.php rendered for auto.
+      $j('#streamQualityControl').hide();
+      $j('#fps').hide();
+    }
   }
 
   //FIXME prevent blocking...not sure what is happening or best way to unblock
@@ -1710,6 +1806,13 @@ function initPage() {
       videoElement.addEventListener('loadedmetadata', function() {
         realEventWidth = videoElement.videoWidth;
         realEventHeight = videoElement.videoHeight;
+        // For codec=auto the player is built after DOMContentLoaded, so the
+        // changeScale() in initPage ran while realEventWidth/Height were still 0
+        // and sized from the (often wrong) monitor eventData dimensions. Now that
+        // the real frame size is known, size once more so Scale=Auto is correct
+        // (regression #6612). Harmless for the server-rendered player: it just
+        // recomputes to the same dimensions.
+        changeScale();
       });
 
       // It is necessary to reset the hardcoded dimensions in `event.php` via `$videoSizeStyle`, because `video.js` modifies the DOM structure, and in `changeScale()` we specify dimensions specifically for `#videoobj`.
@@ -1764,26 +1867,9 @@ function initPage() {
 
     applyInitialRate();
   } else {
-    streamCmdInterval = setInterval(streamQuery, streamTimeout); //Timeout is refresh rate for progressBox and time display
-    if (canStreamNative) {
-      if (!$j('#videoFeed')) {
-        console.log('No element with id tag videoFeed found.');
-      } else {
-        let streamImg = $j('#videoFeed img');
-        if (!streamImg) {
-          streamImg = $j('#videoFeed object');
-        }
-        const observedObject = panZoomEnabled ? 'body' : streamImg;
-        $j(observedObject).click(function(event) {
-          handleClick(event);
-        });
-        $j(streamImg).mousemove(function(event) {
-          handleMove(event);
-        });
-      }
-    }
+    startZmsPlayback();
   } // end if videojs or mjpeg stream
-  $j('#currentTimeValue').html(new Date(eventData.StartDateTime).toLocaleTimeString());
+  $j('#currentTimeValue').html(new Date(String(eventData.StartDateTime).replace(' ', 'T')).toLocaleTimeString());
   nearEventsQuery(eventData.Id);
   initialAlarmCues(eventData.Id); //call ajax+renderAlarmCues
   document.querySelectorAll('select[name="rate"]').forEach(function(el) {
@@ -1791,8 +1877,11 @@ function initPage() {
   });
   console.log('progress');
   progressBarNav();
-  // For video.js, we are already calling changeScale() from the 'DOMContentLoaded' event listener; we shouldn't duplicate these calls.
-  if (!vid) {
+  // For a server-rendered video.js player, changeScale() already ran from the
+  // 'DOMContentLoaded' listener, so skip it here. The zms path (no vid) still
+  // needs it, and so does an auto-built native player: its <video> did not exist
+  // when DOMContentLoaded fired, so the sizer there found no player.
+  if (!vid || autoChosePlayer) {
     console.log('changescale');
     changeScale();
   }
@@ -2224,7 +2313,7 @@ function formatTag(tag) {
   tagElement.append($j('<span>', {class: 'tag-text', text: tagName}));
   // Removing a tag needs Events edit; don't offer it to users who can't.
   if (canEdit.Events) tagElement.append($j('<span>', {class: 'tag-remove', text: '\u00D7'}));
-  $j('.tag-dropdown').before(tagElement);
+  $j('#tags').append(tagElement);
 }
 
 function addTag(tag, buttonPressed = null) {

@@ -34,8 +34,8 @@
 constexpr Seconds StreamBase::MAX_STREAM_DELAY;
 constexpr Milliseconds StreamBase::MAX_SLEEP;
 
-bool StreamBase::encodeJpeg(const Image &image, unsigned char *buffer, size_t *size) const {
-  return image.EncodeJpeg(buffer, size, quality);
+bool StreamBase::encodeJpeg(const Image &image, unsigned char *buffer, size_t capacity, size_t *size) const {
+  return image.EncodeJpeg(buffer, capacity, size, quality);
 }
 
 StreamBase::~StreamBase() {
@@ -575,7 +575,7 @@ bool StreamBase::sendTextFrame(const char *frame_text) {
       initContexts(width, height, pixformat, width, height, config.jpeg_stream_quality);
     }
     // encodeJpeg() applies this stream's quality= (0 falls back to config).
-    encodeJpeg(image, buffer, &n_bytes);
+    encodeJpeg(image, buffer, sizeof(buffer), &n_bytes);
 
     if (type == STREAM_JPEG || type == STREAM_RAW || type == STREAM_ZIP) {
       if (0 > fputs("--" BOUNDARY "\r\n", stdout)) {

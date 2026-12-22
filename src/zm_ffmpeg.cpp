@@ -46,6 +46,8 @@ extern "C" {
 #include <dlfcn.h>
 
 #include <atomic>
+#include <chrono>
+#include <mutex>
 
 /*
       AVCodecID codec_id;
@@ -259,7 +261,9 @@ AVCodecContext *open_fallback_decoder(const AVCodecParameters *codecpar, const A
 // Callback to select hardware pixel format.
 // ctx->opaque must point to an AVPixelFormat containing the desired hw format.
 AVCodecContext *open_video_decoder(
-    AVStream *stream,
+    const AVCodecParameters *codecpar,
+    AVRational framerate,
+    AVRational pkt_timebase,
     const std::string &decoder_name,
     const std::string &hwaccel_name,
     const std::string &hwaccel_device,
@@ -275,10 +279,10 @@ AVCodecContext *open_video_decoder(
   bool use_hwaccel = true;
   AVDictionary *opts = nullptr;
   int ret = 0;
-  std::list<const CodecData *>codec_data = get_decoder_data(stream->codecpar->codec_id, decoder_name.c_str());
+  std::list<const CodecData *>codec_data = get_decoder_data(codecpar->codec_id, decoder_name.c_str());
   if (codec_data.size() == 0 and (!decoder_name.empty() and (decoder_name != "auto"))) {
-    Warning("No decoder for codec %d found with name %s. Trying auto.", stream->codecpar->codec_id, decoder_name.c_str());
-    codec_data = get_decoder_data(stream->codecpar->codec_id, "auto");
+    Warning("No decoder for codec %d found with name %s. Trying auto.", codecpar->codec_id, decoder_name.c_str());
+    codec_data = get_decoder_data(codecpar->codec_id, "auto");
   }
 
   for (auto it = codec_data.begin(); it != codec_data.end(); it ++) {
@@ -288,7 +292,7 @@ AVCodecContext *open_video_decoder(
     codec = avcodec_find_decoder_by_name(chosen_codec_data->codec_name);
 
     if (!codec) {
-      codec = avcodec_find_decoder(stream->codecpar->codec_id);
+      codec = avcodec_find_decoder(codecpar->codec_id);
       if (!codec) {
         // Try and get the codec from the codec context
         Error("Can't find codec for video stream from %s", label.c_str());
@@ -297,13 +301,15 @@ AVCodecContext *open_video_decoder(
     }
 
     ctx = avcodec_alloc_context3(codec);
-    ret = avcodec_parameters_to_context(ctx, stream->codecpar);
+    ret = avcodec_parameters_to_context(ctx, codecpar);
     if (ret < 0) {
       Error("Could not copy codec parameters (error '%s')", av_make_error_string(ret).c_str());
       avcodec_free_context(&ctx);
       continue;
     }
-    ctx->framerate = stream->r_frame_rate;
+    ctx->framerate = framerate;
+    if (pkt_timebase.num)
+      ctx->pkt_timebase = pkt_timebase;
     ctx->sw_pix_fmt = chosen_codec_data->sw_pix_fmt;
 
     // libavcodec defaults thread_count to 1, making software 1080p H.264
@@ -468,9 +474,26 @@ AVCodecContext *open_video_decoder(
 
   if (!ctx) {
     Debug(1, "Failed with known codecs, trying harder");
-    ctx = open_fallback_decoder(stream->codecpar, &codec);
+    ctx = open_fallback_decoder(codecpar, &codec);
+    if (ctx and pkt_timebase.num)
+      ctx->pkt_timebase = pkt_timebase;
   }
   return ctx;
+}
+
+AVCodecContext *open_video_decoder(
+    AVStream *stream,
+    const std::string &decoder_name,
+    const std::string &hwaccel_name,
+    const std::string &hwaccel_device,
+    const std::string &options,
+    const std::string &label,
+    AVPixelFormat &hw_pix_fmt,
+    AVBufferRef *&hw_device_ctx) {
+  // The packet time base is left alone here, as it always was for a stream
+  return open_video_decoder(stream->codecpar, stream->r_frame_rate, AVRational{0, 1},
+                            decoder_name, hwaccel_name, hwaccel_device, options, label,
+                            hw_pix_fmt, hw_device_ctx);
 }
 
 std::vector<enum AVHWDeviceType> hwaccel_candidate_types(const std::string &hwaccel_name) {
@@ -796,34 +819,6 @@ std::string describe_hw_pool_line(const HwPoolInfo &info) {
       info.pool_bytes / 1048576.0);
 }
 
-bool av_log_should_print(AvLogRepeat &state, const std::string &message,
-                         int64_t now_us, int64_t interval_us,
-                         uint64_t *suppressed_out) {
-  for (AvLogRepeat::Entry &entry : state.recent) {
-    if (entry.message != message) continue;
-    if (now_us - entry.last_logged_us < interval_us) {
-      entry.suppressed++;
-      return false;
-    }
-    if (suppressed_out) *suppressed_out = entry.suppressed;
-    entry.suppressed = 0;
-    entry.last_logged_us = now_us;
-    return true;
-  }
-
-  // Not seen before. Evict the least recently printed if the table is full.
-  if (state.recent.size() >= kAvLogRepeatTracked) {
-    size_t oldest = 0;
-    for (size_t i = 1; i < state.recent.size(); i++) {
-      if (state.recent[i].last_logged_us < state.recent[oldest].last_logged_us) oldest = i;
-    }
-    state.recent.erase(state.recent.begin() + oldest);
-  }
-  state.recent.push_back({message, now_us, 0});
-  if (suppressed_out) *suppressed_out = 0;
-  return true;
-}
-
 unsigned int effective_device_frame_budget(const std::vector<int> &monitor_budgets,
                                            unsigned int global_budget) {
   if (monitor_budgets.empty()) return global_budget;
@@ -1107,6 +1102,49 @@ int setup_hwaccel(
   return 0;
 } // end setup_hwaccel
 
+bool av_log_should_print(AvLogRepeat &state, const std::string &message, int level,
+                         int64_t now_us, int64_t interval_us,
+                         uint64_t *suppressed_out) {
+  for (AvLogRepeat::Entry &entry : state.recent) {
+    if ((entry.level != level) || (entry.message != message)) continue;
+    entry.last_seen_us = now_us;
+    if (now_us - entry.last_logged_us < interval_us) {
+      entry.suppressed++;
+      return false;
+    }
+    if (suppressed_out) *suppressed_out = entry.suppressed;
+    entry.suppressed = 0;
+    entry.last_logged_us = now_us;
+    return true;
+  }
+
+  // Not seen before. Evict the entry seen longest ago if the table is full. Not
+  // the one printed longest ago: a message being suppressed is printed only once
+  // an interval however often it comes, so it would go first and lose its count.
+  if (state.recent.size() >= kAvLogRepeatTracked) {
+    size_t oldest = 0;
+    for (size_t i = 1; i < state.recent.size(); i++) {
+      if (state.recent[i].last_seen_us < state.recent[oldest].last_seen_us) oldest = i;
+    }
+    state.recent.erase(state.recent.begin() + oldest);
+  }
+  state.recent.push_back({message, level, now_us, now_us, 0});
+  if (suppressed_out) *suppressed_out = 0;
+  return true;
+}
+
+bool av_log_level_rate_limited(int log_level, int database_level, int file_level) {
+  // FATAL/PANIC must always print: logPrint turns them into process
+  // termination, so suppressing an identical-text repeat would skip that.
+  if (log_level <= Logger::FATAL) return false;
+  // Debug is read for its sequences, so never collapse repeats there.
+  if (log_level >= Logger::DEBUG1) return false;
+  // Otherwise limit only what actually reaches a persistent sink. ffmpeg's
+  // AV_LOG_WARNING maps to INFO and the database level defaults to INFO, so a
+  // fixed WARNING cutoff would miss the common case; use the live thresholds.
+  return (log_level <= database_level) || (log_level <= file_level);
+}
+
 void log_libav_callback(void *ptr, int level, const char *fmt, va_list vargs) {
   Logger *log = Logger::fetch();
   int log_level = 0;
@@ -1146,17 +1184,16 @@ void log_libav_callback(void *ptr, int level, const char *fmt, va_list vargs) {
       // ffmpeg logs have a carriage return, so replace it with terminator
       logString[length-1] = 0;
 
-      // Only the levels that reach the database are rate limited. Debug output
-      // goes to the file alone, and suppressing repeats there would hide the
-      // sequences debug is being read for.
-      if (log_level <= Logger::WARNING) {
+      // Rate limit only repeated diagnostics that land in a persistent sink,
+      // never the fatal levels that terminate the process or debug output.
+      if (av_log_level_rate_limited(log_level, log->databaseLevel(), log->fileLevel())) {
         static std::mutex repeat_mutex;
         static AvLogRepeat repeat;
         uint64_t suppressed = 0;
         bool print;
         {
           std::lock_guard<std::mutex> lock(repeat_mutex);
-          print = av_log_should_print(repeat, logString, steady_now_us(),
+          print = av_log_should_print(repeat, logString, log_level, steady_now_us(),
                                       kAvLogRepeatIntervalUs, &suppressed);
         }
         if (!print) return;
@@ -1214,7 +1251,7 @@ void log_ni_callback(int level, const char *fmt, va_list vargs) {
     bool print;
     {
       std::lock_guard<std::mutex> lock(repeat_mutex);
-      print = av_log_should_print(repeat, logString, steady_now_us(),
+      print = av_log_should_print(repeat, logString, log_level, steady_now_us(),
                                   kAvLogRepeatIntervalUs, &suppressed);
     }
     if (!print) return;
@@ -1644,6 +1681,29 @@ void zm_sws_set_ranges(struct SwsContext *ctx,
   if (!changed) return;
   sws_setColorspaceDetails(ctx, inv_table, srcRange, table, dstRange,
                            brightness, contrast, saturation);
+}
+
+bool SetRtspTransport(AVDictionary **opts, const std::string &url, const std::string &method) {
+  if (StringToUpper(url.substr(0, 4)) != "RTSP")
+    return true;
+  const char *transport = nullptr;
+  if (method == "rtpMulti") {
+    transport = "udp_multicast";
+  } else if (method == "rtpRtsp") {
+    transport = "tcp";
+  } else if (method == "rtpRtspHttp") {
+    transport = "http";
+  } else if (method == "rtpUni") {
+    transport = "udp";
+  } else {
+    Warning("Unknown method (%s)", method.c_str());
+    return false;
+  }
+  if (av_dict_set(opts, "rtsp_transport", transport, 0) < 0) {
+    Warning("Could not set rtsp_transport method '%s'", method.c_str());
+    return false;
+  }
+  return true;
 }
 
 bool is_video_stream(const AVStream * stream) {
