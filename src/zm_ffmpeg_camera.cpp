@@ -345,7 +345,14 @@ int FfmpegCamera::PrimeCapture() {
       }
     }
     mSecondInput = zm::make_unique<FFmpeg_Input>();
-    if (mSecondInput->Open(secondPath.c_str()) > 0) {
+    // When the second stream's video is decoded (e.g. for motion detection on
+    // a lower-resolution substream) use the monitor's configured hwaccel.
+    // Audio-only use is unaffected: audio always decodes in software.
+    const std::string second_hwaccel_name =
+      (monitor and monitor->DecoderUseHWAccel()) ? monitor->DecoderHWAccelName() : std::string();
+    const std::string second_hwaccel_device =
+      monitor ? monitor->DecoderHWAccelDevice() : std::string();
+    if (mSecondInput->Open(secondPath.c_str(), second_hwaccel_name, second_hwaccel_device) > 0) {
       mSecondFormatContext = mSecondInput->get_format_context();
       mAudioStreamId = mSecondInput->get_audio_stream_id();
       mAudioStream = mSecondInput->get_audio_stream();

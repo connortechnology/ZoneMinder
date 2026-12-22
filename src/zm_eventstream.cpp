@@ -402,7 +402,13 @@ bool EventStream::loadEventData(uint64_t event_id) {
     Debug(1, "Loading video file from %s", filepath.c_str());
 
     ffmpeg_input = new FFmpeg_Input();
-    if (ffmpeg_input->Open(filepath.c_str()) < 0) {
+    // Decode playback with the monitor's configured hwaccel when we have it,
+    // falling back to software otherwise.
+    const std::string hwaccel_name =
+      (monitor and monitor->DecoderUseHWAccel()) ? monitor->DecoderHWAccelName() : std::string();
+    const std::string hwaccel_device =
+      monitor ? monitor->DecoderHWAccelDevice() : std::string();
+    if (ffmpeg_input->Open(filepath.c_str(), hwaccel_name, hwaccel_device) < 0) {
       Warning("Unable to open ffmpeg_input %s", filepath.c_str());
       delete ffmpeg_input;
       ffmpeg_input = nullptr;

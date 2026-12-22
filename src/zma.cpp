@@ -726,7 +726,11 @@ int main(int argc, char *argv[]) {
     std::string filepath = event_path + "/" + video_file;
     Info("Opening video file: %s", filepath.c_str());
     ffmpeg_input = new FFmpeg_Input();
-    if (ffmpeg_input->Open(filepath.c_str()) < 0) {
+    // Re-analysis decodes the recorded video; use the monitor's configured
+    // hwaccel so the AI path can offload decoding to the GPU.
+    const std::string hwaccel_name =
+      monitor->DecoderUseHWAccel() ? monitor->DecoderHWAccelName() : std::string();
+    if (ffmpeg_input->Open(filepath.c_str(), hwaccel_name, monitor->DecoderHWAccelDevice()) < 0) {
       Warning("Failed to open video file %s, trying JPEGs", filepath.c_str());
       delete ffmpeg_input;
       ffmpeg_input = nullptr;

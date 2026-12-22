@@ -51,7 +51,10 @@ int FFmpeg_Input::Open(
   return 1;
 }
 
-int FFmpeg_Input::Open(const char *filepath) {
+int FFmpeg_Input::Open(
+    const char *filepath,
+    const std::string &hwaccel_name,
+    const std::string &hwaccel_device) {
   int error;
 
   // Without a callback a network input that accepts the connection and never
@@ -121,11 +124,15 @@ int FFmpeg_Input::Open(const char *filepath) {
       Warning("Unknown stream type");
     }
 
-    // One thread and no hardware decoding, as this class has always decoded
+    // One thread. Hardware decoding is used only when the caller asked for it
+    // (an empty hwaccel_name decodes in software, as this class always did);
+    // it applies to video and falls back to software when unusable.
     FFmpeg_Decoder::Options options;
     // The path can be a URL with a password in it
     options.label = mask_authentication(filepath);
     options.codec_options = "thread_count=1";
+    options.hwaccel_name = hwaccel_name;
+    options.hwaccel_device = hwaccel_device;
     streams[i].decoder.Open(input_format_context->streams[i]->codecpar, options);
   } // end foreach stream
 

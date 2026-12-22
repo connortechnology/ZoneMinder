@@ -1201,6 +1201,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   const std::string &DecoderName() const { return decoder_name; }
   const std::string &DecoderHWAccelName() const { return decoder_hwaccel_name; }
   const std::string &DecoderHWAccelDevice() const { return decoder_hwaccel_device; }
+  bool DecoderUseHWAccel() const { return decoder_use_hwaccel; }
   bool JanusEnabled() {
     return janus_enabled;
   }

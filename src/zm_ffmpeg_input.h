@@ -6,6 +6,7 @@
 #include "zm_ffmpeg_decoder.h"
 #include "zm_time.h"
 
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -20,7 +21,13 @@ class FFmpeg_Input {
   FFmpeg_Input();
   ~FFmpeg_Input();
 
-  int Open(const char *filename );
+  // hwaccel_name/hwaccel_device are passed to the video decoder: "" (the
+  // default) decodes in software, "auto" probes, and anything else is a
+  // comma-separated priority list of device types. Audio always decodes in
+  // software. An unusable hwaccel falls back to software transparently.
+  int Open(const char *filename,
+           const std::string &hwaccel_name = std::string(),
+           const std::string &hwaccel_device = std::string());
   int Open(
     const AVStream *,
     const AVCodecContext *,
