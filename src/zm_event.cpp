@@ -70,6 +70,7 @@ Event::Event(
   frames(0),
   alarm_frames(0),
   alarm_frame_written(false),
+  alarm_image_pending(false),
   tot_score(0),
   max_score(-1),
   max_score_frame_id(0),
@@ -77,6 +78,7 @@ Event::Event(
   //path(""),
   //snapshit_file(),
   snapshot_file_written(false),
+  snapshot_from_analysis(false),
   //alarm_file(""),
   videoStore(nullptr),
   mJpegCodecContext(nullptr),
@@ -500,10 +502,14 @@ Event::~Event() {
         // video_incomplete_file, which would otherwise re-match its own
         // replacement forever.
         if (video_file != video_incomplete_file) {
-          size_t pos;
-          while ((pos = content.find(video_incomplete_file)) != std::string::npos) {
-            content.replace(pos, video_incomplete_file.size(), video_file);
+          std::string rewritten;
+          rewritten.reserve(content.size());
+          size_t offset = 0, pos;
+          while ((pos = content.find(video_incomplete_file, offset)) != std::string::npos) {
+            rewritten.append(content, offset, pos - offset).append(video_file);
+            offset = pos + video_incomplete_file.size();
           }
+          rewritten.append(content, offset, std::string::npos).swap(content);
         }
         fp = fopen(m3u8_path.c_str(), "w");
         if (fp) {
@@ -1034,84 +1040,120 @@ void Event::AddFrame(const std::shared_ptr<ZMPacket>&packet) {
   if (score < 0) score = 0;
   tot_score += score;
 
-  // A full disk fails every frame; say so once and count the rest, which
-  // ~Event reports.
   auto note_frame_write_failure = [&](const std::string &message) {
     if (frame_write_failures == 0)
       Error("%s", message.c_str());
     frame_write_failures++;
   };
 
-  if (save_jpegs & 1) {
-    std::string event_file = stringtf(staticConfig.capture_file_format.c_str(), path.c_str(), frames.load());
-    Debug(1, "Writing capture frame %d to %s", frames.load(), event_file.c_str());
-    if (
-        (packet->ai_frame and WriteJpeg(packet->ai_frame.get(), event_file.c_str()))
-        or
-        // Still on the card: encode it there. A failure falls through to the
-        // software frame below, so this cannot cost us the image.
-        (packet->hw_frame and WriteJpeg(packet->hw_frame.get(), event_file.c_str()))
-        or
-        (packet->in_frame and WriteJpeg(packet->in_frame.get(), event_file.c_str()))
-        or
-        (packet->image and WriteFrameImage(packet->image, packet->timestamp, event_file.c_str()))
-       ) {
-      Debug(1, "Wrote capture frame %d to %s", frames.load(), event_file.c_str());
-      // Success
-    } else {
-      note_frame_write_failure(stringtf("Failed to write frame image at %s", event_file.c_str()));
-    }
-  }  // end if save_jpegs
+  // A "main picture" is any decoded frame or image we can write a JPEG from:
+  // hardware/AV frames are encoded directly, a plain image via WriteFrameImage.
+  // With motion on the secondary stream the main stream is decoded only at
+  // keyframes, so some frames have none of these — only an analysis image, and
+  // fall to the else branch.
+  const bool have_main_picture =
+      packet->ai_frame or packet->hw_frame or packet->in_frame or packet->image;
 
-  Debug(1, "frames %d, score %d max_score %d", frames.load(), score, max_score);
-  // If this is the first frame, we should add a thumbnail to the event directory
-  if ((frames == 1) || (score > max_score) || (!snapshot_file_written)) {
-    write_to_db = true; // web ui might show this as thumbnail, so db needs to know about it.
-    Debug(1, "Writing snapshot to %s", snapshot_file.c_str());
-    if (
-        (packet->ai_frame and WriteJpeg(packet->ai_frame.get(), snapshot_file.c_str()))
-        or
-        (packet->hw_frame and WriteJpeg(packet->hw_frame.get(), snapshot_file.c_str()))
-        or
-        (packet->in_frame and WriteJpeg(packet->in_frame.get(), snapshot_file.c_str()))
-        or
-        (packet->image and WriteFrameImage(packet->image, packet->timestamp, snapshot_file.c_str()))
-       ) {
-      snapshot_file_written = true;
-    } else if (packet->ai_frame or packet->in_frame or packet->image) {
-      Warning("Fail to write snapshot");
-    }
-  } else {
-    Debug(1, "Not Writing snapshot because frames %d score %d > max %d", frames.load(), score, max_score);
-  }
-
-  // We are writing an Alarm frame
-  if (frame_type == ALARM) {
-    // The first frame with a score will be the frame that alarmed the event
-    if (!alarm_frame_written) {
-      write_to_db = true; // OD processing will need it, so the db needs to know about it
-      alarm_frame_written = true;
-      Debug(1, "Writing alarm image to %s", alarm_file.c_str());
-      // Report a failure here. The superseded version of this did and the
-      // rewrite dropped it, so a failed alarm image went by silently.
-      bool written = false;
-      if (packet->ai_frame) {
-        written = WriteJpeg(packet->ai_frame.get(), alarm_file.c_str());
-      } else if (packet->hw_frame and WriteJpeg(packet->hw_frame.get(), alarm_file.c_str())) {
-        written = true;
-      } else if (packet->in_frame) {
-        written = WriteJpeg(packet->in_frame.get(), alarm_file.c_str());
-      } else if (packet->image) {
-        written = WriteFrameImage(packet->image, packet->timestamp, alarm_file.c_str());
+  if (have_main_picture) {
+    if (save_jpegs & 1) {
+      std::string event_file = stringtf(staticConfig.capture_file_format.c_str(), path.c_str(), frames.load());
+      Debug(1, "Writing capture frame %d to %s", frames.load(), event_file.c_str());
+      if (
+          (packet->ai_frame and WriteJpeg(packet->ai_frame.get(), event_file.c_str()))
+          or
+          // Still on the card: encode it there. A failure falls through to the
+          // software frame below, so this cannot cost us the image.
+          (packet->hw_frame and WriteJpeg(packet->hw_frame.get(), event_file.c_str()))
+          or
+          (packet->in_frame and WriteJpeg(packet->in_frame.get(), event_file.c_str()))
+          or
+          (packet->image and WriteFrameImage(packet->image, packet->timestamp, event_file.c_str()))
+         ) {
+        Debug(1, "Wrote capture frame %d to %s", frames.load(), event_file.c_str());
+        // Success
+      } else {
+        note_frame_write_failure(stringtf("Failed to write frame image at %s", event_file.c_str()));
       }
-      if (!written) {
+    }  // end if save_jpegs
+
+    Debug(1, "frames %d, score %d max_score %d", frames.load(), score, max_score);
+    // If this is the first frame, we should add a thumbnail to the event directory
+    if ((frames == 1) || (score > max_score) || (!snapshot_file_written)) {
+      write_to_db = true; // web ui might show this as thumbnail, so db needs to know about it.
+      Debug(1, "Writing snapshot to %s", snapshot_file.c_str());
+      if (
+          (packet->ai_frame and WriteJpeg(packet->ai_frame.get(), snapshot_file.c_str()))
+          or
+          (packet->hw_frame and WriteJpeg(packet->hw_frame.get(), snapshot_file.c_str()))
+          or
+          (packet->in_frame and WriteJpeg(packet->in_frame.get(), snapshot_file.c_str()))
+          or
+          (packet->image and WriteFrameImage(packet->image, packet->timestamp, snapshot_file.c_str()))
+         ) {
+        snapshot_file_written = true;
+      } else if (packet->ai_frame or packet->in_frame or packet->image) {
+        Warning("Fail to write snapshot");
+      }
+    } else {
+      Debug(1, "Not Writing snapshot because frames %d score %d > max %d", frames.load(), score, max_score);
+    }
+
+    // We are writing an Alarm frame, or the first frame with a picture after
+    // an alarm frame that had none (secondary-stream motion with keyframe-only
+    // main decode can alarm on a frame that has no main picture).
+    if (frame_type == ALARM or alarm_image_pending) {
+      // The first frame with a score will be the frame that alarmed the event
+      if (!alarm_frame_written) {
+        write_to_db = true; // OD processing will need it, so the db needs to know about it
+        alarm_frame_written = true;
+        alarm_image_pending = false;
+        Debug(1, "Writing alarm image to %s", alarm_file.c_str());
+        // Report a failure here. The superseded version of this did and the
+        // rewrite dropped it, so a failed alarm image went by silently.
+        bool written = false;
+        if (packet->ai_frame) {
+          written = WriteJpeg(packet->ai_frame.get(), alarm_file.c_str());
+        } else if (packet->hw_frame and WriteJpeg(packet->hw_frame.get(), alarm_file.c_str())) {
+          written = true;
+        } else if (packet->in_frame) {
+          written = WriteJpeg(packet->in_frame.get(), alarm_file.c_str());
+        } else if (packet->image) {
+          written = WriteFrameImage(packet->image, packet->timestamp, alarm_file.c_str());
+        }
+        if (!written) {
+          note_frame_write_failure(stringtf("Failed to write alarm frame image to %s", alarm_file.c_str()));
+        }
+      } else {
+        Debug(3, "Not Writing alarm image because alarm frame already written");
+      }
+    } // end if is an alarm frame
+  } else {
+    Debug(1, "No image");
+    // Motion found on the secondary stream while the main stream is only
+    // decoded at keyframes: this frame has no full picture, only the
+    // analysis image. Write snapshot.jpg and alarm.jpg from that for now; the
+    // next frame with a picture replaces them.
+    if (packet->analysis_image and !snapshot_file_written and !snapshot_from_analysis) {
+      snapshot_from_analysis = true;
+      Debug(1, "Writing analysis image as the snapshot to %s", snapshot_file.c_str());
+      if (!WriteFrameImage(packet->analysis_image, packet->timestamp, snapshot_file.c_str(), true)) {
+        note_frame_write_failure(stringtf("Failed to write snapshot image to %s", snapshot_file.c_str()));
+      }
+    }
+    if (frame_type == ALARM and packet->analysis_image and !alarm_frame_written
+        and !alarm_image_pending) {
+      alarm_image_pending = true;
+      write_to_db = true;
+      Debug(1, "Writing analysis image as the alarm image to %s", alarm_file.c_str());
+      if (!WriteFrameImage(packet->analysis_image, packet->timestamp, alarm_file.c_str(), true)) {
         note_frame_write_failure(stringtf("Failed to write alarm frame image to %s", alarm_file.c_str()));
       }
-    } else {
-      Debug(3, "Not Writing alarm image because alarm frame already written");
     }
-  } // end if is an alarm frame
+  }  // end if has a main picture
 
+  // Analysis images come from the frame motion was detected on, which with
+  // Analysis Source = Secondary is not the main frame, so they do not depend
+  // on packet->image.
   if (save_jpegs & 2) {
     if (packet->analysis_image) {
       std::string event_file = stringtf(staticConfig.analyse_file_format.c_str(), path.c_str(), frames.load());
@@ -1119,9 +1161,9 @@ void Event::AddFrame(const std::shared_ptr<ZMPacket>&packet) {
       if (!WriteFrameImage(packet->analysis_image, packet->timestamp, event_file.c_str(), true)) {
         note_frame_write_failure(stringtf("Failed to write analysis frame image to %s", event_file.c_str()));
       }
-    } else {
+    } else if (packet->image) {
       Debug(1, "Wanted to save analysis frame, but packet has no analysis_image");
-    }  // end if is an alarm frame
+    }
   }  // end if has analysis images turned on
 
   bool db_frame = ( frame_type == BULK )
@@ -1418,6 +1460,22 @@ void Event::Run() {
       Debug(1, "Adding packet %d", packet->image_index);
       this->AddPacket_(packet);
 
+      if (packet->image) {
+        if (monitor->GetOptVideoWriter() == Monitor::PASSTHROUGH) {
+          if (!save_jpegs) {
+            Debug(1, "Deleting image data for %d", packet->image_index);
+            delete packet->image;
+            packet->image = nullptr;
+          }
+        }
+      }
+      // From the secondary stream there can be an analysis image without a
+      // decoded main image
+      if (packet->analysis_image and !(save_jpegs & 2)) {
+        Debug(1, "Deleting analysis image data for %d", packet->image_index);
+        delete packet->analysis_image;
+        packet->analysis_image = nullptr;
+      }
       // Use wait=false: deletePacket may have advanced our iterator to end()
       // while we were in AddPacket_ without the queue lock.
       packetqueue->increment_it(packetqueue_it, false);

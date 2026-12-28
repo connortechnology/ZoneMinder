@@ -433,7 +433,7 @@ if ($force_native) {
                         array_map(function($r){return $r/100;},
                           array_filter(
                             array_keys($rates),
-                            function($r){return $r >= 0 ? true : false;}
+                            function($r): bool{return $r >= 0 ? true : false;}
                           ))) ?>];
                       var player = videojs('videoobj', {
                         controls: true,
@@ -448,10 +448,6 @@ if ($force_native) {
                         liveTracker: {
                           trackingThreshold: 0
                         }
-                      });
-                      player.zoomrotate({
-                        zoom: 1,
-                        rotate: 0
                       });
 <?php if ($has_hls && !$Event->EndDateTime()): ?>
                       // Live HLS: retry on errors — the manifest grows as recording continues.
@@ -633,7 +629,6 @@ if (0) { // Need to do this in ajax.
   </div><!--page-->
   <link href="skins/<?php echo $skin ?>/js/video-js.css" rel="stylesheet">
   <script src="skins/<?php echo $skin ?>/js/video.min.js"></script>
-  <script src="./js/videojs.zoomrotate.js"></script>
   <script src="<?php echo cache_bust('skins/classic/views/js/event-zms-hints.js') ?>"></script>
   <script src="<?php echo cache_bust('js/EventStream.js') ?>"></script>
 <?php
