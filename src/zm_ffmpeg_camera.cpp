@@ -74,7 +74,9 @@ FfmpegCamera::FfmpegCamera(
   frameCount(0),
   error_count(0),
   stream_width(0),
-  stream_height(0) {
+  stream_height(0),
+  size_parser(nullptr),
+  size_context(nullptr) {
   mMaskedPath = remove_authentication(mPath);
   mMaskedSecondPath = remove_authentication(mSecondPath);
 
@@ -365,16 +367,20 @@ int FfmpegCamera::PrimeCapture() {
     }
   }  // end if have secondPath
 
-  if (
-    ((unsigned int)mVideoStream->codecpar->width != width)
-    ||
-    ((unsigned int)mVideoStream->codecpar->height != height)
-  ) {
-    Debug(1, "Monitor dimensions are %dx%d but camera is sending %dx%d",
-          width, height, mVideoStream->codecpar->width, mVideoStream->codecpar->height);
+  // The size the camera is actually sending, published through SourceSize() so
+  // the monitor can reconcile it (#9266). The camera keeps the monitor-assigned
+  // width/height; the monitor's ResolveCameraSize()/TakeCameraSize() decide
+  // whether to adopt a different detected size. OpenFfmpeg set these before it
+  // was folded into PrimeCapture.
+  stream_width = mVideoStream->codecpar->width;
+  stream_height = mVideoStream->codecpar->height;
+  if (monitor->AutoResolution()) {
+    // The monitor deals with a different size, and says what it did.
+    OpenSizeParser();
+  } else if (((unsigned int)stream_width != width) || ((unsigned int)stream_height != height)) {
+    Info("Monitor dimensions are %dx%d but camera is sending %dx%d",
+         width, height, stream_width, stream_height);
   }
-  width = mVideoStream->codecpar->width;
-  height = mVideoStream->codecpar->height;
 
   // Seed fallback per-frame durations (in each stream's time_base) used to space
   // loops apart when a packet's own duration is missing. Live values from
@@ -391,6 +397,42 @@ int FfmpegCamera::PrimeCapture() {
 
   mIsPrimed = true;
   return 1;
+}
+
+void FfmpegCamera::OpenSizeParser() {
+  const AVCodecParameters *par = mVideoStream->codecpar;
+  size_parser = av_parser_init(par->codec_id);
+  if (!size_parser) {
+    Debug(1, "No parser for %s, can't watch for a size change", avcodec_get_name(par->codec_id));
+    return;
+  }
+  // Packets come from a demuxer, so each one is a whole frame.
+  size_parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+
+  // Holds the extradata, which says whether packets are length-prefixed. It is
+  // never opened as a decoder.
+  size_context = avcodec_alloc_context3(nullptr);
+  if (!size_context or avcodec_parameters_to_context(size_context, par) < 0) {
+    Error("Unable to set up a parser for %s", avcodec_get_name(par->codec_id));
+    av_parser_close(size_parser);
+    size_parser = nullptr;
+  }
+}
+
+// codecpar is no use for this, as it keeps the size the stream was opened with. The
+// two may not agree on what a size is, so compare with the first keyframe instead.
+bool FfmpegCamera::KeyframeSizeChanged(const AVPacket *pkt) {
+  if (!size_parser or !(pkt->flags & AV_PKT_FLAG_KEY) or !pkt->data or pkt->size <= 0) return false;
+
+  uint8_t *out = nullptr;
+  int out_size = 0;
+  av_parser_parse2(size_parser, size_context, &out, &out_size, pkt->data, pkt->size,
+                   pkt->pts, pkt->dts, pkt->pos);
+  if (size_parser->width <= 0 or size_parser->height <= 0) return false;
+
+  const Vector2 size(size_parser->width, size_parser->height);
+  if (keyframe_size == Vector2()) keyframe_size = size;
+  return size != keyframe_size;
 }
 
 int FfmpegCamera::PreCapture() {
@@ -613,6 +655,12 @@ int FfmpegCamera::Capture(std::shared_ptr<ZMPacket> &zm_packet) {
     }
 
     if ( packet->stream_index == mVideoStreamId) {
+      // Before the packet is handed over, so a passthrough recording never holds
+      // two sizes: its header can only describe one.
+      if (KeyframeSizeChanged(packet.get())) {
+        Warning("Camera resolution changed mid-stream, reconnecting");
+        return -1;
+      }
       lastPTS = mLastVideoPTS;
     } else if (packet->stream_index == mAudioStreamId) {
       lastPTS = mLastAudioPTS;
@@ -756,6 +804,12 @@ int FfmpegCamera::Close() {
   mLastAudioPTS = 0;
   mLastVideoDTS = AV_NOPTS_VALUE;
   mLastAudioDTS = AV_NOPTS_VALUE;
+  stream_width = 0;
+  stream_height = 0;
+  if (size_parser) av_parser_close(size_parser);
+  size_parser = nullptr;
+  avcodec_free_context(&size_context);
+  keyframe_size = {};
 
   if ( mFormatContext ) {
     avformat_close_input(&mFormatContext);

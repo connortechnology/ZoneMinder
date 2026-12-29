@@ -48,6 +48,7 @@ set(TEST_SOURCES
   zm_swscale_insize.cpp
   zm_image_overlay_offset.cpp
   zm_monitor_shm.cpp
+  zm_monitor_resolution.cpp
   zm_monitor_shared_value.cpp
   zm_monitor_check_action.cpp
   zmu_helpers.cpp

@@ -117,6 +117,7 @@ struct AIDetectionSetting {
 class Monitor : public std::enable_shared_from_this<Monitor> {
   friend class MonitorStream;
   friend class MonitorLinkExpression;
+  friend class DecoderThread;
   friend class ONVIF;
   friend class DecoderThread;
 
@@ -375,10 +376,17 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
      ** it without hard-coding the convention. Reuses the retired
      ** video_fifo_path field, same offset and size. */
     char stream_socket_path[64]; /* +704  (was video_fifo_path) */
+    /* Size of the pictures in the image rings, after rotation. A reader lays the
+     * rings out from this, as the Monitors row may have changed since zmc read it.
+     * Adopted from upstream #9266; carved from the front 8 bytes of the retired
+     * audio_fifo_path slot so ai_server's 912-byte layout and every offset after
+     * janus_pin stay put. */
+    SharedValue<uint32_t> width;   /* +768 */
+    SharedValue<uint32_t> height;  /* +772 */
     /* Formerly audio_fifo_path, retired with video_fifo_path when the media
      ** FIFOs were replaced by the stream socket. Kept reserved at its original
-     ** offset and size, free for a future 64-byte field. */
-    char reserved_path2[64];  /* +768  (was audio_fifo_path) */
+     ** offset, now 8 bytes shorter after width/height took its front. */
+    char reserved_path2[56];  /* +776  (was audio_fifo_path) */
     char janus_pin[64];       /* +832 */
     /* Wall clock second up to which the capture thread should keep measuring
      * the audio level even though AudioDetection is off. The monitor editor's
@@ -407,6 +415,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   // the culprit named rather than corrupting shm silently.
   static_assert(sizeof(SharedData) == 912, "SharedData layout changed; update Memory.pm and Monitor.php offsets");
   static_assert(offsetof(SharedData, stream_socket_path) == 704, "stream_socket_path offset changed; update Memory.pm and Monitor.php");
+  static_assert(offsetof(SharedData, width) == 768, "width offset changed; update Memory.pm and Monitor.php");
   static_assert(offsetof(SharedData, janus_pin) == 832, "janus_pin offset changed; update Memory.pm and Monitor.php");
   static_assert(offsetof(SharedData, audio_level_until) == 896, "audio_level_until offset changed; update Memory.pm and Monitor.php");
   static_assert(offsetof(SharedData, onvif_status) == 900, "onvif_status offset changed; update Memory.pm and Monitor.php");
@@ -745,6 +754,11 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
 
   int    camera_width;
   int    camera_height;
+  bool   auto_resolution = false;     // No size was typed, so take it from the camera
+  Vector2 pending_size;               // Sent by the camera, to be taken before the next connect()
+  Vector2 refused_size;               // Could not be taken, so capture goes on without it this time
+  Vector2 decoded_size;               // Of the first frame decoded since the camera was primed
+  std::atomic<bool> decoded_size_changed{false};  // Set by the decoder, makes Capture() fail
   unsigned int    width;              // Normally the same as the camera, but not if partly rotated
   unsigned int    height;             // Normally the same as the camera, but not if partly rotated
   bool            v4l_multi_buffer;
@@ -1043,9 +1057,6 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   bool SkipUntilKeyframe(bool keyframe);
   // A quarter turn needs 4:2:0 chroma, so 4:2:2 is converted when rotating.
   static bool CanPassthroughFormat(AVPixelFormat format, Orientation orientation);
-  // Upstream's capture-thread decode path. Not run in ai_server (DecoderThread
-  // decodes), but kept and unit-tested for its queue/keyframe helpers.
-  bool Decode();
   packetqueue_iterator  *analysis_it;
   std::unique_ptr<AnalysisThread> analysis_thread;
   packetqueue_iterator *decoder_it;
@@ -1167,11 +1178,30 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   Rgb colour_val;        /* RGB32 color */
   int usedsubpixorder;
 
+  // Whether the camera, just primed, sends a size this monitor should take.
+  bool SourceSizeChanged();
+  // Checks, applies and records a size. False if it can't be used.
+  bool TakeCameraSize(const Vector2 &detected);
+  // Sets the camera's size, and the monitor's to that after rotation.
+  void SetCameraSize(const Vector2 &size);
+  // Size of the pictures zmc is writing now. 0x0 if it isn't running.
+  Vector2 PublishedSize() const;
+  // Compares a decoded frame with the first one. For codecs whose size can't be
+  // read from a keyframe's headers, such as MJPEG.
+  void CheckDecodedSize(const Vector2 &size);
+  // Rebuilds the camera if its size isn't the monitor's any more.
+  void RebuildResizedCamera();
+  // Zones stored in pixels, which don't follow a change of size.
+  std::vector<std::string> PixelZoneNames();
+  // Records the size for the web, and for the next start. Tests replace it.
+  virtual void StoreLastSize(const Vector2 &size);
+  // Room for shared memory. Tests replace it.
+  virtual uint64_t ShmBytesAvailable() const;
 
  public:
   explicit Monitor();
 
-  ~Monitor();
+  virtual ~Monitor();
 
   SharedData *getSharedData() { return shared_data; };
   void AddPrivacyBitmask();
@@ -1179,6 +1209,13 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   void LoadCamera();
   void LoadAIDetectionSettings();  // Load per-class AI detection settings from database
   nlohmann::json FilterDetections(const nlohmann::json &detections);  // Filter detections based on AI settings
+  // On Auto, makes sure the size is known and matches what the camera last sent.
+  // Call it before connect(). Opens the camera only when the size
+  // is unknown. False when it is still unknown, and connect() can't be called.
+  bool ResolveCameraSize();
+  // The camera sends another size than this monitor's. PrimeCapture() and Play()
+  // return -1 for it, and ResolveCameraSize() deals with it.
+  bool ResizePending() const { return pending_size != Vector2(); }
   const std::shared_ptr<Camera> getCamera() { return camera; }
   static int SanitiseImageBufferCount(int count);
   bool connect();
@@ -1355,6 +1392,7 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   inline bool RTSPServer() const { return rtsp_server; }
   inline bool RecordAudio() const { return record_audio; }
   inline bool CPUAffinity() const { return cpu_affinity; }
+  inline bool AutoResolution() const { return auto_resolution; }
   inline bool WallClockTimestamps() const { return wallclock_timestamps; }
 
   /*

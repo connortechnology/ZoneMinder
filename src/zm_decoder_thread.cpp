@@ -11,8 +11,9 @@
 #include "libavutil/hwcontext_ni_quad.h"
 #endif
 
-DecoderThread::DecoderThread(Monitor *monitor) :
+DecoderThread::DecoderThread(Monitor *monitor, bool start) :
   monitor_(monitor), terminate_(false), avg_send_us_(0), send_count_(0) {
+  if (!start) return;
   thread_ = std::thread(&DecoderThread::Run, this);
   if (monitor_->CPUAffinity()) PinToCaptureCpuSet(thread_);
 }
@@ -337,6 +338,12 @@ bool DecoderThread::Decode() {
     // hw_frame here would report zero downloads at exactly the moment we are
     // downloading every single frame.
     if (was_on_device and transferred > 0) monitor_->hw_frame_downloads_++;
+  }
+  // Compare the decoded frame's size with the first keyframe's so the monitor
+  // notices a camera that changed resolution (#9266), including codecs like
+  // MJPEG whose size cannot be read from a keyframe's headers.
+  if (packet->in_frame) {
+    monitor_->CheckDecodedSize({packet->in_frame->width, packet->in_frame->height});
   }
   if (packet->in_frame && !packet->image) {
     // Use a pipeline-friendly pixel format. Prefer the decoded frame's native

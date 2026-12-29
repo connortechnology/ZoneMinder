@@ -61,6 +61,7 @@ extern "C" {
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <filesystem>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -104,7 +105,7 @@ std::string load_monitor_sql =
   "`AnalysisUpdateDelay`, `MaxFPS`, `AlarmMaxFPS`,"
   "`Device`, `Channel`, `Format`, `V4LMultiBuffer`, `V4LCapturesPerFrame`, "
   "`Protocol`, `Method`, `Options`, `User`, `Pass`, `Host`, `Port`, `Path`, "
-  "`SecondPath`, `Width`, `Height`, `Colours`, `Palette`, `Orientation`+0, "
+  "`SecondPath`, `Width`, `Height`, `LastWidth`, `LastHeight`, `Colours`, `Palette`, `Orientation`+0, "
   "`Deinterlacing`, "
   "`Decoder`, `DecoderHWAccelName`, `DecoderHWAccelDevice`, `DeviceFrameBudget`, "
   "`SaveJPEGs`, `VideoWriter`, `EncoderParameters`, "
@@ -543,8 +544,7 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
   }
   col++;
 
-  /* "Protocol, Method, Options, User, Pass, Host, Port, Path, SecondPath,
-   * Width, Height, Colours, Palette, Orientation+0, Deinterlacing, " */
+  /* "Protocol, Method, Options, User, Pass, Host, Port, Path, SecondPath, Width, Height, LastWidth, LastHeight, Colours, Palette, Orientation+0, Deinterlacing, " */
   protocol = dbrow[col] ? dbrow[col] : "";
   col++;
   method = dbrow[col] ? dbrow[col] : "";
@@ -607,6 +607,14 @@ void Monitor::Load(MYSQL_ROW dbrow, bool load_zones = true, Purpose p = QUERY) {
   col++;
   camera_height = atoi(dbrow[col]);
   col++;
+  // Without a typed size it comes from the camera. Start from the last one seen, so that
+  // shared memory is there while the camera is away. Only FfmpegCamera reports its size.
+  auto_resolution = (type == FFMPEG) and (!camera_width or !camera_height);
+  if (auto_resolution) {
+    camera_width = atoi(dbrow[col]);
+    camera_height = atoi(dbrow[col + 1]);
+  }
+  col += 2;
   colours = atoi(dbrow[col]);
   // colours from DB is legacy {1,3,4}. Derive the actual pixel format.
   col++;
@@ -1132,7 +1140,188 @@ int Monitor::SanitiseImageBufferCount(int count) {
   return count;
 }
 
+// Bytes for one picture in shared memory: RGBA, the largest format carried, with
+// 32-byte aligned rows. 0 when the size is not valid.
+static size_t ImageSlotBytes(int width, int height) {
+  const int size = av_image_get_buffer_size(AV_PIX_FMT_RGBA, width, height, 32);
+  return size > 0 ? size : 0;
+}
+
+bool Monitor::ResolveCameraSize() {
+  Vector2 detected = pending_size;
+  pending_size = {};
+  if (!auto_resolution) return true;
+
+  const bool known = camera_width and camera_height;
+  if (detected == Vector2()) {
+    if (known) return true;
+
+    if (!camera) LoadCamera();
+    if (camera->PrimeCapture() > 0) detected = camera->SourceSize();
+    camera->Close();
+    if (detected == Vector2()) return false;
+  }
+
+  if (TakeCameraSize(detected)) return true;
+  if (!known) return false;
+  // Go on at the old size. Without this the next prime would ask for the same
+  // size again, and the monitor would reconnect without ever capturing.
+  refused_size = detected;
+  return true;
+}
+
+bool Monitor::SourceSizeChanged() {
+  if (!auto_resolution) return false;
+  const Vector2 detected = camera->SourceSize();
+  if (detected == Vector2() or detected == Vector2(camera_width, camera_height)) return false;
+  if (detected == refused_size) {
+    // Tried just now and it failed. Try again after the next reconnect.
+    refused_size = {};
+    return false;
+  }
+  pending_size = detected;
+  return true;
+}
+
+bool Monitor::TakeCameraSize(const Vector2 &detected) {
+  // The camera chooses these numbers, so check them against what the LastWidth
+  // and LastHeight columns can hold and what ffmpeg can allocate.
+  if (detected.x_ > UINT16_MAX or detected.y_ > UINT16_MAX
+      or av_image_check_size(detected.x_, detected.y_, 0, nullptr) < 0) {
+    Error("%s: camera reports an unusable resolution of %dx%d", name.c_str(), detected.x_, detected.y_);
+    return false;
+  }
+
+  // Both rings, which are nearly all of what connect() maps. Mapping more than there
+  // is room for succeeds, and zmc is then killed when it writes there.
+  const uint64_t needed = 2 * static_cast<uint64_t>(image_buffer_count) * ImageSlotBytes(detected.x_, detected.y_);
+  const uint64_t available = ShmBytesAvailable();
+  if (needed > available) {
+    Error("%s: camera resolution %dx%d needs %" PRIu64 " MB of shared memory but %s has %" PRIu64 " MB free",
+          name.c_str(), detected.x_, detected.y_, needed >> 20, staticConfig.PATH_MAP.c_str(), available >> 20);
+    return false;
+  }
+
+  if (camera_width > 0 and camera_height > 0) {
+    Warning("%s: resolution changed from %dx%d to %dx%d",
+            name.c_str(), camera_width, camera_height, detected.x_, detected.y_);
+    for (const std::string &zone : PixelZoneNames()) {
+      Warning("%s: zone %s is stored in pixels and may not cover the same area at the new resolution. "
+              "Save it again in the zone editor", name.c_str(), zone.c_str());
+    }
+  } else {
+    Info("%s: camera resolution is %dx%d", name.c_str(), detected.x_, detected.y_);
+  }
+
+  SetCameraSize(detected);
+  StoreLastSize(detected);
+  UpdateFeedSettings();
+  return true;
+}
+
+void Monitor::SetCameraSize(const Vector2 &size) {
+  camera_width = size.x_;
+  camera_height = size.y_;
+  const bool swap = orientation == ROTATE_90 or orientation == ROTATE_270;
+  width = swap ? camera_height : camera_width;
+  height = swap ? camera_width : camera_height;
+  RebuildResizedCamera();
+}
+
+Vector2 Monitor::PublishedSize() const {
+#if ZM_MEM_MAPPED
+  const std::string path = stringtf("%s/zm.mmap.%u", staticConfig.PATH_MAP.c_str(), id);
+  const int fd = OpenMonitorMapFile(path.c_str(), false);
+  if (fd < 0) return {};
+
+  const auto read = [fd](void *value, size_t size, size_t offset) {
+    return pread(fd, value, size, static_cast<off_t>(offset)) == static_cast<ssize_t>(size);
+  };
+  uint32_t struct_size = 0;
+  uint32_t size[2] = {};
+  decltype(SharedData::valid) valid = {};
+  const bool ok = read(&struct_size, sizeof(struct_size), offsetof(SharedData, size))
+      and read(size, sizeof(size), offsetof(SharedData, width))
+      and read(&valid, sizeof(valid), offsetof(SharedData, valid));
+  close(fd);
+  if (!ok or struct_size != sizeof(SharedData) or !valid) return {};
+  if (size[0] > UINT16_MAX or size[1] > UINT16_MAX or !size[0] or !size[1]) return {};
+  return {static_cast<int>(size[0]), static_cast<int>(size[1])};
+#else
+  return {};
+#endif
+}
+
+void Monitor::CheckDecodedSize(const Vector2 &size) {
+  if (!auto_resolution or decoded_size_changed) return;
+  if (decoded_size == Vector2()) decoded_size = size;
+  if (size == decoded_size) return;
+  Warning("%s: decoded pictures changed from %dx%d to %dx%d, reconnecting", name.c_str(),
+          decoded_size.x_, decoded_size.y_, size.x_, size.y_);
+  decoded_size_changed = true;
+}
+
+void Monitor::RebuildResizedCamera() {
+  pending_size = {};
+  refused_size = {};
+  // V4L2 channels share static state between their camera objects
+  if (!camera or type == LOCAL) return;
+  if (camera->Width() == static_cast<unsigned int>(camera_width)
+      and camera->Height() == static_cast<unsigned int>(camera_height)) return;
+
+  camera = nullptr;
+  LoadCamera();
+  // Frames can't be compared with a reference image of another size
+  ref_image_reset_ = true;
+}
+
+std::vector<std::string> Monitor::PixelZoneNames() {
+  std::vector<std::string> names;
+  std::lock_guard<std::mutex> lock(zone_specs_mutex);
+  for (const Zone::Spec &spec : zone_specs) {
+    // The same test as Zone::ParseCoords()
+    if (spec.coords.find('.') == std::string::npos) names.push_back(spec.name);
+  }
+  return names;
+}
+
+void Monitor::StoreLastSize(const Vector2 &size) {
+  // Queued, so that capture doesn't wait for the database
+  dbQueue.push(stringtf("UPDATE Monitors SET LastWidth=%d, LastHeight=%d WHERE Id=%u", size.x_, size.y_, id));
+}
+
+uint64_t Monitor::ShmBytesAvailable() const {
+  // On error this is the largest value, which leaves it to connect() to find out
+  std::error_code ec;
+  return std::filesystem::space(staticConfig.PATH_MAP, ec).available;
+}
+
 bool Monitor::connect() {
+  if (purpose != CAPTURE) {
+    // The rings are laid out by zmc's size. A reader's own is as old as its last look
+    // at the database, and the file size doesn't tell 1920x1080 from 1080x1920.
+    const Vector2 published = PublishedSize();
+    if (published != Vector2() and published != Vector2(width, height)) {
+      Debug(1, "%s: zmc is capturing at %dx%d, not %ux%u", name.c_str(), published.x_, published.y_, width, height);
+      const bool swap = orientation == ROTATE_90 or orientation == ROTATE_270;
+      SetCameraSize(swap ? Vector2(published.y_, published.x_) : published);
+    }
+  }
+  if (auto_resolution and (!width or !height)) {
+    Debug(1, "%s: camera resolution is not known yet", name.c_str());
+    return false;
+  }
+  size_t n_zones;
+  if (zones_loaded) {
+    ReloadZones();
+    n_zones = zones.size();
+  } else {
+    n_zones = Zone::Count(shared_from_this());
+  }
+  if (n_zones != zone_count) {
+    Warning("Monitor %d has incorrect zone_count %d != %zu", id, zone_count, n_zones);
+    zone_count = n_zones;
+  }
   if (mem_ptr != nullptr) {
     Warning("Already connected. Please call disconnect first.");
   }
@@ -1146,11 +1335,11 @@ bool Monitor::connect() {
   // 32-byte alignment) and fall back to camera->ImageSize() if that probe
   // fails, so we never shrink the slot.
   size_t image_size = camera->ImageSize();
-  int upper_bound = av_image_get_buffer_size(AV_PIX_FMT_RGBA, width, height, 32);
-  if (upper_bound > 0 && static_cast<size_t>(upper_bound) > image_size) {
-    Debug(1, "SHM slot sized for upper bound %d (was camera->ImageSize()=%zu)",
+  const size_t upper_bound = ImageSlotBytes(width, height);
+  if (upper_bound > image_size) {
+    Debug(1, "SHM slot sized for upper bound %zu (was camera->ImageSize()=%zu)",
           upper_bound, image_size);
-    image_size = static_cast<size_t>(upper_bound);
+    image_size = upper_bound;
   }
   shm_slot_size = image_size;
   mem_size = sizeof(SharedData)
@@ -1403,6 +1592,8 @@ bool Monitor::connect() {
     } else {
       shared_data->stream_socket_path[0] = 0;
     }
+    shared_data->width = width;
+    shared_data->height = height;
     shared_data->reserved_path2[0] = 0;
     shared_data->janus_pin[0] = 0;
     shared_data->last_frame_score = 0;
@@ -1477,11 +1668,10 @@ bool Monitor::connect() {
     Error("Shared data not initialised by capture daemon for monitor %s", name.c_str());
     disconnect();
     return false;
-  //} else {
-    //for (int32_t i = 0; i < image_buffer_count; i++) {
-      //image_buffer[i]->AVPixFormat(image_pixelformats[i]); /* Don't release the internal buffer or replace it with another */
-      //Debug(1, "image pixformat for %d is %s", i, av_get_pix_fmt_name((AVPixelFormat)image_pixelformats[i]));
-    //}
+  } else if (shared_data->width.load() and shared_data->height.load()
+             and (shared_data->width.load() != width or shared_data->height.load() != height)) {
+    Info("%s: zmc changed the picture size while we were connecting", name.c_str());
+    return false;
   }
   // image_buffer[] is constructed above with a hardcoded YUV420P placeholder
   // format because we don't yet know which AVPixelFormat zmc has written into
@@ -4116,6 +4306,8 @@ void Monitor::Reload() {
     Error("Can't run query: %s", mysql_error(&dbconn));
   } else if (MYSQL_ROW dbrow = row->mysql_row()) {
     Load(dbrow, true /*load zones */, purpose);
+    RebuildResizedCamera();  // Load() keeps the camera there is
+
     delete row;
   }  // end if row
 
@@ -4638,9 +4830,8 @@ int Monitor::Capture() {
   std::shared_ptr<ZMPacket> packet = std::make_shared<ZMPacket>();
   packet->image_index = shared_data->capture_image_count;
   packet->timestamp = std::chrono::system_clock::now();
-  shared_data->heartbeat_time =
-      std::chrono::system_clock::to_time_t(packet->timestamp);
-  int captureResult = camera->Capture(packet);
+  shared_data->heartbeat_time = std::chrono::system_clock::to_time_t(packet->timestamp);
+  int captureResult = decoded_size_changed ? -1 : camera->Capture(packet);
   Debug(4, "Back from capture result=%d image count %d timestamp %" PRId64, captureResult, shared_data->capture_image_count.load(),
       static_cast<int64>(std::chrono::duration_cast<Microseconds>(packet->timestamp.time_since_epoch()).count())
       );
@@ -5306,10 +5497,6 @@ void Monitor::flushDecoderQueue() {
   packetqueue.notify_all();  // wake the analysis thread if it's waiting
 }
 
-// NOTE: Monitor::Decode() below is upstream's capture-thread decode path and is
-// not called in ai_server, which decodes in DecoderThread (zm_decoder_thread.cpp).
-// Kept for its reusable helpers and as the reference for wiring the secondary-
-// stream feed's EffectiveDecoding into DecoderThread.
 // The codec can consume packets without ever returning a frame for them: after
 // lost or corrupt slices (RTP over UDP) H.264 drops pictures until it has one it
 // can reference again. Pairing each frame with the oldest entry would leave those
@@ -5394,380 +5581,6 @@ bool Monitor::SendToDecoder(DecodingOption mode, bool keyframe, const DecodeDema
     return false;
   }
   return !SkipUntilKeyframe(keyframe);
-}
-
-bool Monitor::Decode() {
-  // Taken once, so every phase below works to the same mode
-  const DecodingOption effective_decoding = EffectiveDecoding(decoding, GetFeedState());
-  AVCodecContext *context = GetVideoCodecContext();
-  ZMPacketLock packet_lock;
-  std::shared_ptr<ZMPacket> packet;
-
-  // ===========================================================================
-  // PHASE 1: Try to receive a decoded frame from the decoder
-  // ===========================================================================
-  // We do receive BEFORE send (reverse of normal libavcodec workflow) because
-  // we need to maintain packet locks on packets while they're in the decoder.
-  // Packets in decoder_queue have been sent but not yet received.
-
-  if (!decoder_queue.empty()) {
-    // If decoding is on-demand and no longer needed, flush rather than
-    // trying to receive stale frames from the decoder.
-    bool needs_decoding = DecoderOutputWanted(effective_decoding, GetDecodeDemand());
-
-    if (!needs_decoding) {
-      Debug(1, "Flushing decoder in phase 1: %zu packets queued but decoding no longer needed",
-            decoder_queue.size());
-      avcodec_flush_buffers(context);
-      for (auto &lock : decoder_queue) {
-        if (lock.packet_) {
-          lock.packet_->decoded = true;
-          lock.packet_->notify_all();
-        }
-      }
-      decoder_queue.clear();
-      decoder_needs_keyframe = true;
-      packetqueue.notify_all();
-      // Fall through to Phase 2 which will skip decoding for the current packet
-    } else {
-      Debug(2, "Decoder queue has %zu packets, trying receive_frame", decoder_queue.size());
-      auto &front_lock = decoder_queue.front();
-      auto front_packet = front_lock.packet_;
-
-      int ret = front_packet->receive_frame(context);
-      if (ret > 0) {
-        // Success - got a decoded frame; hand it to the packet it came from
-        av_frame_ptr frame = std::move(front_packet->in_frame);
-        auto match = MatchDecodedFrame(frame->pts);
-        if (match == decoder_queue.end()) {
-          Debug(1, "Dropping decoded frame pts %" PRId64 ", older than every packet in the decoder queue", frame->pts);
-          return true;
-        }
-        packet_lock = std::move(*match);
-        decoder_queue.erase(match);
-        packet = packet_lock.packet_;
-        packet->in_frame = std::move(frame);
-        Debug(2, "Received frame for packet %d, decoder queue pop size=%zu", packet->image_index, decoder_queue.size());
-        // Continue to PHASE 3 (frame processing)
-      } else if (ret < 0) {
-        // Decoder error
-        return false;
-      } else {
-        // EAGAIN - no frame available yet.
-        // The decoder still requires additional input packets.
-        Debug(2, "Decoder needs additional input after packet %d (EAGAIN)", front_packet->image_index);
-      }
-    }  // end if needs_decoding
-  }
-
-  // ===========================================================================
-  // PHASE 2: Get a new packet and send it to decoder (if needed)
-  // ===========================================================================
-  // Only if we didn't receive a frame above
-
-  if (!packet) {
-    // Throttle: don't queue too many packets in the decoder
-    int max_keyframe = packetqueue.get_max_keyframe_interval();
-    if ((max_keyframe > 0) &&
-        (decoder_queue.size() > DecoderQueueLimit(max_keyframe, context))) {
-      // Only reached when receiving above came back EAGAIN: the codec waits for
-      // input, so holding it back would stop decoding for good. Start over from
-      // the next keyframe.
-      Warning("Decoder queue full (%zu packets) and the codec wants more input, flushing it", decoder_queue.size());
-      avcodec_flush_buffers(context);
-      flushDecoderQueue();
-      decoder_needs_keyframe = true;
-    }
-
-    // Get next packet from the main packet queue
-    packet_lock = packetqueue.get_packet(decoder_it);
-    packet = packet_lock.packet_;
-    if (!packet) {
-      Debug(2, "No packet available");
-      return false;
-    }
-
-    // Audio packets don't need video decoding
-    if (packet->codec_type != AVMEDIA_TYPE_VIDEO) {
-      Debug(3, "Audio packet %d, marking decoded", packet->image_index);
-      packet->decoded = true;
-      packet->notify_all();
-      packetqueue.notify_all();  // Wake up analysis thread
-      packetqueue.increment_it(decoder_it, !decoder_queue.empty());
-      return true;
-    }
-
-    // Check if this packet needs to be sent to the decoder
-    bool already_decoded = packet->image || packet->in_frame || !packet->packet->size;
-    bool should_decode = !already_decoded
-      && SendToDecoder(effective_decoding, packet->keyframe, GetDecodeDemand());
-
-    if (!should_decode && !decoder_queue.empty()) {
-      // Viewer stopped (or decoding no longer needed) while packets were
-      // queued in the decoder.  Flush the codec so we don't carry stale
-      // state, and release all queued packet locks.
-      Debug(1, "Flushing decoder: %zu packets queued but decoding no longer needed",
-            decoder_queue.size());
-      avcodec_flush_buffers(context);
-      for (auto &lock : decoder_queue) {
-        if (lock.packet_) {
-          lock.packet_->decoded = true;
-          lock.packet_->notify_all();
-        }
-      }
-      decoder_queue.clear();
-      packetqueue.notify_all();
-    }
-
-    if (should_decode) {
-      Debug(2,
-        "Sending packet=%d to decoder "
-        "key=%d, "
-        "flags=0x%x, "
-        "pts=%lld, "
-        "dts=%lld, "
-        "decoder queue size=%zu",
-        packet->image_index,
-        packet->keyframe,
-        packet->packet->flags,
-        (long long)packet->packet->pts,
-        (long long)packet->packet->dts,
-        decoder_queue.size()
-      );
-      SystemTimePoint starttime = std::chrono::system_clock::now();
-      int ret = packet->send_packet(context);
-      SystemTimePoint endtime = std::chrono::system_clock::now();
-
-      // Warn if send_packet is taking too long
-      int fps = static_cast<int>(get_capture_fps());
-      if (ret >= 0 && packet->keyframe && (effective_decoding == DECODING_KEYFRAMES || (effective_decoding == DECODING_KEYFRAMESONDEMAND && !hasViewers()))) {
-        decoder_requires_next_packet = true;
-        Debug(2, "Decoder requires follow-up packets after keyframe %d (EAGAIN=%s). Capture fps=%d, decoder queue size=%zu, duration=%.3f, ret=%d", packet->image_index, (ret == 0) ? "true" : "false", fps, decoder_queue.size(), FPSeconds(endtime - starttime).count(), ret);
-      }
-
-      Milliseconds warning_threshold;
-      if (decoder_requires_next_packet) {
-        // Decoder may legitimately require additional packets
-        // before producing the first decoded frame.
-        warning_threshold = Milliseconds(500);
-      } else if (fps > 0) {
-        warning_threshold = Milliseconds(1000 / fps);
-      } else {
-        warning_threshold = Milliseconds(1000);
-      }
-
-      if ((endtime - starttime > warning_threshold) && Logger::fetch()->debugOn()) {
-        Warning(
-            "Decode cycle for packet %d took %.3f seconds%s. "
-            "Capture fps=%d, queue size=%zu, keyframe interval=%d, ret=%d",
-            packet->image_index,
-            FPSeconds(endtime - starttime).count(),
-            decoder_requires_next_packet
-                ? " (keyframe startup / decoder latency)"
-                : "",
-            fps,
-            decoder_queue.size(),
-            packetqueue.get_max_keyframe_interval(),
-            ret);
-      } else {
-        Debug(3, "send_packet took: %.3f seconds. Capture fps is %d", FPSeconds(endtime - starttime).count(), fps);
-      }
-
-      if (ret == 0) {
-        // EAGAIN - decoder's input buffer is full, need to drain first
-        // Return false to let caller wait before retrying
-        Debug(2, "send_packet returned EAGAIN, waiting before retry");
-        return false;
-      } else if (ret < 0) {
-        // Warn at the start of a run of rejected packets; a corrupt stream can
-        // fail on every packet, so the rest of the run stays at Debug.
-        if (decode_send_failures++ == 0) {
-          Warning("Monitor %u %s: decoder rejected packet %d: %s (%d)",
-              id, name.c_str(), packet->image_index, av_make_error_string(ret).c_str(), ret);
-        } else {
-          Debug(1, "Monitor %u: decoder rejected packet %d: %s (%d)",
-              id, packet->image_index, av_make_error_string(ret).c_str(), ret);
-        }
-        return false;
-      }
-
-      if (decode_send_failures) {
-        Info("Monitor %u %s: decoder accepting packets again after %u rejected",
-            id, name.c_str(), decode_send_failures);
-        decode_send_failures = 0;
-      }
-
-      // Success - packet sent to decoder, queue it for receive later
-      decoder_queue.push_back(std::move(packet_lock));
-      packetqueue.increment_it(decoder_it, false);
-      return true;  // Frame will be received on a future call
-    }
-
-    // Packet doesn't need decoding (or already has frame/image)
-    Debug(2, "Packet %d doesn't need decoding: %s%s", packet->image_index, Decoding_Strings[effective_decoding].c_str(),
-          decoder_needs_keyframe ? ", the decoder needs a keyframe next" : "");
-    packetqueue.increment_it(decoder_it, !decoder_queue.empty());
-
-    // Update last_write_time even when not decoding so that zmwatch
-    // doesn't think the monitor has stalled.  This matters for modes
-    // like KEYFRAMESONDEMAND where non-keyframe packets are skipped
-    // between keyframe decodes.
-    if (packet->codec_type == AVMEDIA_TYPE_VIDEO) {
-      shared_data->last_write_time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    }
-  }
-
-  // ===========================================================================
-  // PHASE 3: Convert decoded frame to Image
-  // ===========================================================================
-
-  if (packet->in_frame) {
-    // Handle hardware-accelerated frames
-    int hw_ret = packet->transfer_hwframe(context);
-    if (hw_ret < 0) {
-      // Hardware transfer failed - frame is unusable
-      Debug(1, "Hardware frame transfer failed for packet %d", packet->image_index);
-      packet->decoded = true;
-      packet->notify_all();
-      packetqueue.notify_all();
-      if (decoder_requires_next_packet ) {
-        decoder_requires_next_packet = false;
-      }
-      return false;
-    }
-
-    if (!packet->image) {
-      // Pick the most pipeline-friendly format Image can represent. If the
-      // decoder's native format is one Image supports, capture into that
-      // directly so sws_scale becomes a no-op identity copy via av_image_copy
-      // (Image::Assign(AVFrame*) takes that fast path on src_fmt == format).
-      // Otherwise fall back to YUV420P, which is universally supported and
-      // the smallest planar option.
-      //
-      // Cross-process consistency with zms is maintained per-slot via
-      // image_pixelformats[index] (written by WriteShmFrame, read on the
-      // zms side before each frame is consumed) — not by pinning the SHM
-      // to a single format here.
-      unsigned int native_colours, native_subpixelorder;
-      AVPixelFormat native_fmt = static_cast<AVPixelFormat>(packet->in_frame->format);
-      const char *native_fmt_name = av_get_pix_fmt_name(native_fmt);
-      if (!native_fmt_name) native_fmt_name = "unknown";
-
-      if (CanPassthroughFormat(native_fmt, orientation) && zm_colours_from_pixformat(native_fmt, native_colours, native_subpixelorder)) {
-        Debug(1, "Using native frame format %s", native_fmt_name);
-      } else {
-        Debug(1, "Converting %s to yuv420p for pipeline", native_fmt_name);
-        native_colours = ZM_COLOUR_GRAY8;
-        native_subpixelorder = ZM_SUBPIX_ORDER_YUV420P;
-      }
-
-      packet->image = new Image(camera_width, camera_height, native_colours, native_subpixelorder);
-
-      bool have_converter = setupConvertContext(packet->in_frame.get(), packet->image);
-      if (have_converter) {
-        if (!packet->image->Assign(packet->in_frame.get(), convert_context)) {
-          delete packet->image;
-          packet->image = nullptr;
-        }
-      } else {
-        delete packet->image;
-        packet->image = nullptr;
-      }
-    }
-
-    // ===========================================================================
-    // PHASE 4: Prepare Y-channel image for analysis (if needed)
-    // ===========================================================================
-
-    if ((shared_data->analysing != ANALYSING_NONE) && (analysis_image == ANALYSISIMAGE_YCHANNEL)) {
-      Image *y_image = packet->get_y_image();
-      if (y_image) {
-        if (packet->in_frame->width != camera_width || packet->in_frame->height != camera_height) {
-          y_image->Scale(camera_width, camera_height);
-        }
-        applyOrientation(y_image);
-      } else if (effective_decoding == DECODING_ALWAYS) {
-        Error("Want to use y-channel, but no in_frame or wrong format");
-      }
-    }
-  }  // end if packet->in_frame
-
-  // ===========================================================================
-  // PHASE 5: Process the RGB image (deinterlace, rotate, privacy, timestamp)
-  // ===========================================================================
-
-  if (packet->image) {
-    Image *capture_image = packet->image;
-    if (decoder_requires_next_packet ) {
-      decoder_requires_next_packet = false;
-    }
-
-    // Deinterlacing
-    if (deinterlacing_value) {
-      if (!applyDeinterlacing(packet, capture_image)) {
-        packet->decoded = true;
-        packet->notify_all();
-        packetqueue.notify_all();  // Wake up analysis thread
-        return false;
-      }
-    }
-
-    // Rotation/flip
-    applyOrientation(capture_image);
-
-    // Privacy masking
-    if (privacy_bitmask) {
-      capture_image->MaskPrivacy(privacy_bitmask);
-    }
-
-    // Timestamp overlay
-    if (config.timestamp_on_capture) {
-      TimestampImage(capture_image, packet->timestamp);
-    }
-
-    // Write to shared image buffer.
-    unsigned int index = (shared_data->last_decoder_index + 1) % image_buffer_count;
-    shared_data->decoder_image_count++;
-    Debug(5, "SHM WRITE packet=%d index=%u", packet->image_index, index);
-    WriteShmFrame(index, capture_image);
-    shared_timestamps[index] = zm::chrono::duration_cast<timeval>(packet->timestamp.time_since_epoch());
-    shared_data->signal = signal_check_points ? CheckSignal(capture_image) : true;
-    shared_data->last_decoder_index = index;
-    shared_data->last_write_time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-
-    // Warn if falling behind
-    auto lag = std::chrono::system_clock::now() - packet->timestamp;
-    if (lag > Seconds(static_cast<int>(config.watch_max_delay))) {
-      Warning("Decoding is not keeping up. %.2f seconds behind capture.", FPSeconds(lag).count());
-    }
-  }
-
-  // Capture paths that deliver a raw Image without an ffmpeg decode (e.g.
-  // LocalCamera/V4L2) leave packet->in_frame null even though the pixels are
-  // already present. Wrap the image's planes in an AVFrame — no copy, just
-  // pointers via PopulateFrame — so in_frame consumers work without a real
-  // decode step. Any format the Image supports is fine; consumers that need a
-  // specific layout check for themselves (get_y_image, for instance, rejects
-  // RGB with a precise "no Y plane" message rather than "no frame").
-  //
-  // Done here, after PHASE 5, so the frame reflects the oriented/masked image
-  // (we don't re-run orientation on a shared Y plane), and after the codec
-  // phases so transfer_hwframe is never called with a null codec context.
-  // videostore is unaffected: it prefers packet->image for frame data and
-  // always derives pts from packet->timestamp, never in_frame->pts.
-  if (packet->image && !packet->in_frame) {
-    av_frame_ptr synth{av_frame_alloc()};
-    if (synth && (packet->image->PopulateFrame(synth.get()) >= 0)) {
-      packet->in_frame = std::move(synth);
-      Debug(2, "Synthesized in_frame from image for packet %d (%s)",
-            packet->image_index, av_get_pix_fmt_name(packet->image->PixFormat()));
-    }
-  }
-
-  packet->decoded = true;
-  packet->notify_all();
-  packetqueue.notify_all();  // Wake up analysis thread waiting for decoded packets
-  return true;
 }
 
 std::string Monitor::Substitute(const std::string &format, SystemTimePoint ts_time) const {
@@ -6831,6 +6644,8 @@ int Monitor::PrimeCapture() {
   // initialising after zmc started) would pin the monitor to software for the
   // life of the process.
   decoder_use_hwaccel = true;
+  decoded_size = {};
+  decoded_size_changed = false;
 
   // The new stream may carry a different audio codec, which the old decoder would reject.
   audio_detector.Close();
@@ -6838,6 +6653,7 @@ int Monitor::PrimeCapture() {
 
   int ret = camera->PrimeCapture();
   if (ret <= 0) return ret;
+  if (SourceSizeChanged()) return -1;
 
   if (-1 != camera->getVideoStreamId()) {
     video_stream_id = packetqueue.addStream();
@@ -7022,6 +6838,7 @@ int Monitor::Pause() {
 int Monitor::Play() {
   int ret = camera->PrimeCapture();
   if (ret <= 0) return ret;
+  if (SourceSizeChanged()) return -1;
 
   if (-1 != camera->getVideoStreamId()) {
     video_stream_id = packetqueue.addStream();

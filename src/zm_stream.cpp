@@ -526,10 +526,13 @@ bool StreamBase::sendTextFrame(const char *frame_text) {
   int labelsize = 2;
 
   if (monitor) {
-    width = monitor->Width();
-    height = monitor->Height();
-    //colours = monitor->Colours();
-    //subpixelorder = monitor->SubpixelOrder();
+    // An Auto monitor has no size until its camera has first been seen
+    if (monitor->Width() and monitor->Height()) {
+      width = monitor->Width();
+      height = monitor->Height();
+    }
+    colours = monitor->Colours();
+    subpixelorder = monitor->SubpixelOrder();
     labelsize = monitor->LabelSize();
   }
   Debug(2, "Sending %dx%dx%dx%d * %d scale text frame '%s'",
