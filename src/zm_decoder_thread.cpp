@@ -79,6 +79,10 @@ void DecoderThread::Run() {
 }
 
 bool DecoderThread::Decode() {
+  // Taken once, so every phase below works to the same mode
+  const Monitor::DecodingOption effective_decoding =
+      Monitor::EffectiveDecoding(monitor_->decoding, monitor_->GetFeedState());
+
   if (monitor_->decoding != Monitor::DECODING_NONE) {
     // Not fatal... because we can still record
     if ((!monitor_->mVideoCodecContext) and monitor_->camera->NeedsDecode()) {
@@ -111,6 +115,8 @@ bool DecoderThread::Decode() {
 #endif
         } // end while packets in queue
         if (new_decoder_queue.size()) monitor_->decoder_queue = std::move(new_decoder_queue);
+        // A new decoder that was given nothing has no reference frames yet
+        monitor_->decoder_needs_keyframe = !sending;
       } else {
         Debug(1, "Failed to open decoder, have %zu delayed packets to clear", monitor_->decoder_queue.size());
         while (!monitor_->decoder_queue.empty() and !zm_terminate) {
@@ -136,11 +142,7 @@ bool DecoderThread::Decode() {
   if (!monitor_->decoder_queue.empty()) {
     // If decoding is on-demand and no longer needed, flush rather than
     // trying to receive stale frames from the decoder.
-     bool needs_decoding =
-      (monitor_->decoding == Monitor::DECODING_ALWAYS) ||
-      (monitor_->decoding == Monitor::DECODING_KEYFRAMES) ||
-      ((monitor_->decoding == Monitor::DECODING_ONDEMAND) && (monitor_->hasViewers() || monitor_->shared_data->last_decoder_index == monitor_->image_buffer_count)) ||
-      ((monitor_->decoding == Monitor::DECODING_KEYFRAMESONDEMAND) && monitor_->hasViewers());
+    bool needs_decoding = Monitor::DecoderOutputWanted(effective_decoding, monitor_->GetDecodeDemand());
 
     if (!needs_decoding) {
       Debug(1, "Flushing decoder in phase 1: %zu packets queued but decoding no longer needed",
@@ -153,6 +155,7 @@ bool DecoderThread::Decode() {
         }
       }
       monitor_->decoder_queue.clear();
+      monitor_->decoder_needs_keyframe = true;
       monitor_->packetqueue.notify_all();
       // Fall through to Phase 2 which will skip decoding for the current packet
     } else {
@@ -162,10 +165,18 @@ bool DecoderThread::Decode() {
 
       int ret = front_packet->receive_frame(monitor_->mVideoCodecContext);
       if (ret > 0) {
-        // Success - got a decoded frame, take ownership and process it
-        packet_lock = std::move(monitor_->decoder_queue.front());
-        monitor_->decoder_queue.pop_front();
-        packet = front_packet;
+        // Success - got a decoded frame; hand it to the packet it came from
+        monitor_->decoder_requires_next_packet = false;
+        av_frame_ptr frame = std::move(front_packet->in_frame);
+        auto match = monitor_->MatchDecodedFrame(frame->pts);
+        if (match == monitor_->decoder_queue.end()) {
+          Debug(1, "Dropping decoded frame pts %" PRId64 ", older than every packet in the decoder queue", frame->pts);
+          return true;
+        }
+        packet_lock = std::move(*match);
+        monitor_->decoder_queue.erase(match);
+        packet = packet_lock.packet_;
+        packet->in_frame = std::move(frame);
         Debug(2, "Received frame for packet %d", packet->image_index);
         // Continue to PHASE 3 (frame processing)
       } else if (ret < 0) {
@@ -191,9 +202,14 @@ bool DecoderThread::Decode() {
     // Throttle: don't queue too many packets in the decoder
     int max_keyframe = monitor_->packetqueue.get_max_keyframe_interval();
     if ((max_keyframe > 0) &&
-        (monitor_->decoder_queue.size() > 2 * static_cast<size_t>(max_keyframe))) {
-      Debug(1, "Decoder queue full (%zu packets), throttling", monitor_->decoder_queue.size());
-      return false;
+        (monitor_->decoder_queue.size() > Monitor::DecoderQueueLimit(max_keyframe, monitor_->mVideoCodecContext))) {
+      // Only reached when receiving above came back EAGAIN: the codec waits for
+      // input, so holding it back would stop decoding for good. Start over from
+      // the next keyframe.
+      Warning("Decoder queue full (%zu packets) and the codec wants more input, flushing it", monitor_->decoder_queue.size());
+      if (monitor_->mVideoCodecContext) avcodec_flush_buffers(monitor_->mVideoCodecContext);
+      monitor_->flushDecoderQueue();
+      monitor_->decoder_needs_keyframe = true;
     }
 
     // Get next packet from the main packet queue
@@ -214,13 +230,9 @@ bool DecoderThread::Decode() {
     }
 
     // Check if this packet needs to be sent to the decoder
-    bool dominated = packet->image || packet->in_frame || !packet->packet->size;
-    bool should_decode = !dominated && (
-      (monitor_->decoding == Monitor::DECODING_ALWAYS) ||
-      ((monitor_->decoding == Monitor::DECODING_ONDEMAND) && (monitor_->hasViewers() || monitor_->shared_data->last_decoder_index == monitor_->image_buffer_count)) ||
-      ((monitor_->decoding == Monitor::DECODING_KEYFRAMES) && packet->keyframe) ||
-      ((monitor_->decoding == Monitor::DECODING_KEYFRAMESONDEMAND) && (monitor_->hasViewers() || packet->keyframe))
-    );
+    bool already_decoded = packet->image || packet->in_frame || !packet->packet->size;
+    bool should_decode = !already_decoded
+      && monitor_->SendToDecoder(effective_decoding, packet->keyframe, monitor_->GetDecodeDemand());
 
     if (!should_decode && !monitor_->decoder_queue.empty()) {
       // Viewer stopped (or decoding no longer needed) while packets were
@@ -311,6 +323,14 @@ bool DecoderThread::Decode() {
         return false;
       }
 
+      // The codec may hold the keyframe back until it gets more input (frame
+      // threads, B-frame reordering), so let the packets after it through until
+      // it returns a frame.
+      if (packet->keyframe and (effective_decoding == Monitor::DECODING_KEYFRAMES
+            or (effective_decoding == Monitor::DECODING_KEYFRAMESONDEMAND and !monitor_->hasViewers()))) {
+        monitor_->decoder_requires_next_packet = true;
+      }
+
       // Success - packet sent to decoder, queue it for receive later
       monitor_->decoder_queue.push_back(std::move(packet_lock));
       monitor_->packetqueue.increment_it(monitor_->decoder_it, false);
@@ -320,6 +340,11 @@ bool DecoderThread::Decode() {
     // Packet doesn't need decoding (or already has frame/image)
     Debug(2, "Packet %d doesn't need decoding (mode=%d)", packet->image_index, static_cast<int>(monitor_->decoding));
     monitor_->packetqueue.increment_it(monitor_->decoder_it, !monitor_->decoder_queue.empty());
+
+    // Not decoding this packet is by choice, so don't let zmwatch take the
+    // monitor for stalled between keyframes and restart it.
+    monitor_->shared_data->last_write_time =
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   }
 
   // ===========================================================================
@@ -386,14 +411,16 @@ bool DecoderThread::Decode() {
   // PHASE 4: Prepare Y-channel image for analysis (if needed)
   // ===========================================================================
 
-  if ((monitor_->shared_data->analysing != Monitor::ANALYSING_NONE) && (monitor_->analysis_image == Monitor::ANALYSISIMAGE_YCHANNEL)) {
+  // A packet that was not decoded has no image to prepare
+  if (packet->in_frame && (monitor_->shared_data->analysing != Monitor::ANALYSING_NONE)
+      && (monitor_->analysis_image == Monitor::ANALYSISIMAGE_YCHANNEL)) {
     Image *y_image = packet->get_y_image();
     if (y_image) {
       if (packet->in_frame->width != monitor_->camera_width || packet->in_frame->height != monitor_->camera_height) {
         y_image->Scale(monitor_->camera_width, monitor_->camera_height);
       }
       monitor_->applyOrientation(y_image);
-    } else if (monitor_->decoding == Monitor::DECODING_ALWAYS) {
+    } else if (effective_decoding == Monitor::DECODING_ALWAYS) {
       Error("Want to use y-channel, but no in_frame or wrong format");
     }
   }

@@ -132,6 +132,11 @@ class DecodingMonitor : public Monitor {
   }
 
   void SetDecoding(DecodingOption option) { decoding = option; }
+  void SetYChannelAnalysis() {
+    analysis_image = ANALYSISIMAGE_YCHANNEL;
+    data_.analysing = ANALYSING_ALWAYS;
+  }
+  time_t LastWriteTime() const { return data_.last_write_time; }
   // Runs Decode() until it is done with packet `index`. The packets after it
   // stay queued, so Decode() never waits for one. The decode loop lives in
   // DecoderThread; drive it directly without starting its background thread.
@@ -331,6 +336,33 @@ TEST_CASE("Monitor::Decode waits for a keyframe when it goes back to decoding ev
     CHECK(monitor->sent.count(i) == 1);
     CHECK(packets[i]->image != nullptr);
   }
+}
+
+// The decoder holds a keyframe back until it gets more input: OpenDecoder() asks
+// for two frame threads, and streams with B-frames are reordered. Nobody is
+// watching, so nothing but the keyframe itself calls for the packets after it.
+TEST_CASE("Monitor::Decode gets an image from every keyframe with nobody watching", "[Monitor][decoder]") {
+  EnsureConfig();
+  const std::filesystem::path file = std::filesystem::path(ZM_SOURCE_DIR) / "tests" / "data" / "mp4" / "hevc-gop.mp4";
+  const auto mode = GENERATE(Monitor::DECODING_KEYFRAMES, Monitor::DECODING_KEYFRAMESONDEMAND);
+  CAPTURE(mode);
+  auto monitor = std::make_shared<DecodingMonitor>(file.string());
+  auto &packets = monitor->packets;
+  REQUIRE(packets.size() == 40);
+  monitor->SetDecoding(mode);
+  monitor->SetYChannelAnalysis();
+  monitor->DecodeThrough(35);
+
+  for (int i : {0, 20}) {
+    INFO("keyframe " << i);
+    CHECK(packets[i]->image != nullptr);
+    CHECK(packets[i]->y_image != nullptr);
+  }
+  // Only the few packets the codec needs to let go of the keyframe
+  CHECK(monitor->sent.size() < 20);
+  CHECK(packets[15]->image == nullptr);
+  // zmwatch restarts zmc, and may reboot the camera, when this stays 0
+  CHECK(monitor->LastWriteTime() > 0);
 }
 
 TEST_CASE("Monitor::CanPassthroughFormat keeps 4:2:2 out of quarter turns", "[Monitor]") {
