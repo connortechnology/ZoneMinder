@@ -964,7 +964,8 @@ void MonitorStream::runStream() {
         image_buffer = &monitor->analysis_image_buffer;
         pixelformats = monitor->analysis_image_pixelformats;
       }
-      AVPixelFormat pixformat = pixelformats[index];
+      // Neither ring has a slot for the "nothing published yet" index
+      AVPixelFormat pixformat = (index >= 0 and index < monitor->image_buffer_count) ? pixelformats[index] : AV_PIX_FMT_NONE;
 
     Debug(1, "our next count %d, our image_count %d analysis_image_count %d",
         new_count, image_count, analysis_image_count);
@@ -1253,40 +1254,23 @@ void MonitorStream::SingleImage(int scale) {
   static JOCTET img_buffer[ZM_MAX_IMAGE_SIZE];
   Image scaled_image;
 
-  int count = 10; // Give it 1 second to connect or else send text frame.
-  while (count and (monitor->shared_data->last_decoder_index >= monitor->image_buffer_count) and !zm_terminate) {
-    Debug(1, "Waiting for capture to begin. last decoder index %d >=? %d",
-          monitor->shared_data->last_decoder_index.load(), monitor->image_buffer_count);
+  // Give it 1 second to connect or else send text frame.
+  SystemTimePoint timestamp;
+  Image *snap_image = monitor->LatestImage(timestamp);
+  for (int count = 10; !snap_image and count and !zm_terminate; count--) {
+    Debug(1, "Waiting for the first image");
     std::this_thread::sleep_for(Milliseconds(100));
-    count--;
+    snap_image = monitor->LatestImage(timestamp);
   }
-  if (!count) {
+  if (!snap_image) {
     sendTextFrame("No image available.");
     return;
   }
 
-  int index = monitor->shared_data->last_analysis_index % monitor->image_buffer_count;
-  count = 10; // Give it 1 second to connect or else send text frame.
-  while (count and (monitor->image_pixelformats[index]<=AV_PIX_FMT_NONE) and !zm_terminate) {
-    Debug(1, "Waiting for analysis to begin. last write index %d >=? %d",
-          monitor->shared_data->last_analysis_index.load(), monitor->image_buffer_count);
-    std::this_thread::sleep_for(Milliseconds(1));
-    count--;
-  }
-
-  if (!count and monitor->image_pixelformats[index]<=AV_PIX_FMT_NONE) {
-    sendTextFrame("No image available.");
-    return;
-  }
-
-  AVPixelFormat pixformat = monitor->image_pixelformats[index];
-  // index is last_analysis_index, so serve from the analysis ring; the
-  // helper adopts the per-slot AVPixelFormat published by the analysis
-  // process before the bytes are interpreted.
-  Image *snap_image = monitor->ReadAnalysisShmFrame(index);
-  Debug(1, "Sending regular image index %d, pix format is %d %s %d", index, pixformat, zm_get_pix_fmt_name(pixformat), snap_image->Size());
+  const AVPixelFormat pixformat = snap_image->AVPixFormat();
+  Debug(1, "Sending single image, pix format is %d %s %d", pixformat, zm_get_pix_fmt_name(pixformat), snap_image->Size());
   if (!config.timestamp_on_capture) {
-    monitor->TimestampImage(snap_image, SystemTimePoint(zm::chrono::duration_cast<Microseconds>(monitor->shared_timestamps[index])));
+    monitor->TimestampImage(snap_image, timestamp);
   }
 
   int l_width  = floor(snap_image->Width()  * scale / ZM_SCALE_BASE);

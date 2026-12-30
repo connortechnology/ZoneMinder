@@ -1486,6 +1486,12 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
   // viewers. Used by the secondary-stream feed path, which scores a smaller
   // frame and scales a copy up to the monitor's size for viewing.
   void WriteAlarmImage(const Image &src);
+  // Publish the picture of an analysed packet into the analysis ring. A packet
+  // that was not decoded has none, and leaves the last picture current.
+  void PublishAnalysis(const ZMPacket &packet, int analysis_image_count);
+  // The newest picture for a still: the last analysed one or, before there is
+  // one, the last decoded one. nullptr when nothing was decoded yet.
+  Image *LatestImage(SystemTimePoint &timestamp);
   Image *GetDecodedImage(int32_t index) {
     return image_buffer[index];
   };

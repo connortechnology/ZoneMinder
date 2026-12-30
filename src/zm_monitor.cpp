@@ -1880,6 +1880,64 @@ void Monitor::WriteAlarmImage(const Image &src) {
   shared_data->last_analysis_index = index;
 }
 
+void Monitor::PublishAnalysis(const ZMPacket &packet, int analysis_image_count) {
+  // Counts every packet, with or without a picture: the analysis rate comes from it
+  shared_data->last_read_index = analysis_image_count % image_buffer_count;
+
+  const int index = (shared_data->last_analysis_index + 1) % image_buffer_count;
+  Image *slot = analysis_image_buffer[index];
+  auto assign_frame = [&](const AVFrame *frame) {
+    slot->AVPixFormat(static_cast<AVPixelFormat>(frame->format));
+    slot->Assign(frame);
+  };
+
+  bool published = true;
+  if (packet.ai_frame) {
+    assign_frame(packet.ai_frame.get());
+  } else if (packet.analysis_image) {
+    slot->Assign(*packet.analysis_image);
+  } else if (packet.in_frame) {
+    assign_frame(packet.in_frame.get());
+  } else if (packet.out_frame) {
+    assign_frame(packet.out_frame.get());
+  } else {
+    // Not decoded, as most packets are when only keyframes are. Moving on to a
+    // slot without writing it would show viewers an old picture, or a black one.
+    published = false;
+    if (decoding == DECODING_ALWAYS and objectdetection != OBJECT_DETECTION_NONE)
+      Error("Unable to find an image to assign for index %d packet %d", index, packet.image_index);
+    else
+      Debug(1, "Unable to find an image to assign for index %d packet %d", index, packet.image_index);
+  }
+
+  if (published) {
+    // Take the format the buffer actually adopted: a frame in a format Image
+    // cannot store (NV12 off a cuda/vaapi download) is converted by Assign, so
+    // recording the frame's own format here would publish a pixel format the
+    // shm bytes do not have.
+    analysis_image_pixelformats[index] = slot->AVPixFormat();
+    Debug(1, "pixformat %d for index %d, packet %d", analysis_image_pixelformats[index], index, packet.image_index);
+    shared_analysis_timestamps[index] = zm::chrono::duration_cast<timeval>(packet.timestamp.time_since_epoch());
+    shared_data->last_analysis_index = index;
+  }
+  shared_data->analysis_image_count = analysis_image_count;
+}
+
+Image *Monitor::LatestImage(SystemTimePoint &timestamp) {
+  // Both indexes are image_buffer_count until something is published
+  int index = shared_data->last_analysis_index;
+  if (index >= 0 and index < image_buffer_count and analysis_image_pixelformats[index] > AV_PIX_FMT_NONE) {
+    timestamp = SystemTimePoint(zm::chrono::duration_cast<Microseconds>(shared_analysis_timestamps[index]));
+    return ReadAnalysisShmFrame(index);
+  }
+  index = shared_data->last_decoder_index;
+  if (index >= 0 and index < image_buffer_count and image_pixelformats[index] > AV_PIX_FMT_NONE) {
+    timestamp = SystemTimePoint(zm::chrono::duration_cast<Microseconds>(shared_timestamps[index]));
+    return ReadShmFrame(index);
+  }
+  return nullptr;
+}
+
 bool Monitor::GetImage(int32_t index, int scale) {
   if (index < 0 || index >= image_buffer_count) {
     Debug(1, "Invalid index %d passed. image_buffer_count = %d", index, image_buffer_count);
@@ -3382,90 +3440,7 @@ int Monitor::Analyse() {
       // queued packet no longer pins a decoder pool buffer (refs #4860).
       packetqueue.releaseDecoded();
 
-      unsigned int index = (shared_data->last_analysis_index+1) % image_buffer_count;
-      if (
-          objectdetection == OBJECT_DETECTION_QUADRA
-          || objectdetection == OBJECT_DETECTION_MX_ACCL
-          || objectdetection == OBJECT_DETECTION_OPENVINO
-          || objectdetection == OBJECT_DETECTION_UVICORN
-          ) {
-        // Only do these if it's a video packet.
-        if (packet->ai_frame) {
-          analysis_image_buffer[index]->AVPixFormat(static_cast<AVPixelFormat>(packet->ai_frame->format));
-          Debug(1, "ai_frame pixformat %d, for index %d, packet %d", packet->ai_frame->format, index, packet->image_index);
-          analysis_image_buffer[index]->Assign(packet->ai_frame.get());
-          // Take the format the buffer actually adopted: a frame in a format
-          // Image cannot store (NV12 off a cuda/vaapi download) is converted by
-          // Assign, so recording the frame's own format here would publish a
-          // pixel format the shm bytes do not have.
-          analysis_image_pixelformats[index] = analysis_image_buffer[index]->AVPixFormat();
-        } else if (packet->analysis_image) {
-          analysis_image_buffer[index]->Assign(*packet->analysis_image);
-          analysis_image_pixelformats[index] = packet->analysis_image->AVPixFormat();
-          Debug(1, "analysis %d, for index %d, packet %d", analysis_image_pixelformats[index], index, packet->image_index);
-        } else if (0 and packet->image) {
-          analysis_image_buffer[index]->Assign(*packet->image);
-          analysis_image_pixelformats[index] = packet->image->AVPixFormat();
-          Debug(1, "image %d, for index %d", analysis_image_pixelformats[index], index);
-        } else if (packet->in_frame) {
-          analysis_image_buffer[index]->AVPixFormat(static_cast<AVPixelFormat>(packet->in_frame->format));
-          Debug(1, "in_frame pixformat %d, for index %d, packet %d", packet->in_frame->format, index, packet->image_index);
-          analysis_image_buffer[index]->Assign(packet->in_frame.get());
-          // Take the format the buffer actually adopted: a frame in a format
-          // Image cannot store (NV12 off a cuda/vaapi download) is converted by
-          // Assign, so recording the frame's own format here would publish a
-          // pixel format the shm bytes do not have.
-          analysis_image_pixelformats[index] = analysis_image_buffer[index]->AVPixFormat();
-        } else if (packet->out_frame) {
-          analysis_image_buffer[index]->AVPixFormat(static_cast<AVPixelFormat>(packet->out_frame->format));
-          Debug(1, "out_frame pixformat %d, for index %d, packet %d", packet->out_frame->format, index, packet->image_index);
-          analysis_image_buffer[index]->Assign(packet->out_frame.get());
-          // Take the format the buffer actually adopted: a frame in a format
-          // Image cannot store (NV12 off a cuda/vaapi download) is converted by
-          // Assign, so recording the frame's own format here would publish a
-          // pixel format the shm bytes do not have.
-          analysis_image_pixelformats[index] = analysis_image_buffer[index]->AVPixFormat();
-        } else if (decoding == DECODING_ALWAYS) {
-          Error("Unable to find an image to assign for index %d packet %d", index, packet->image_index);
-        }
-        shared_analysis_timestamps[index] = zm::chrono::duration_cast<timeval>(packet->timestamp.time_since_epoch());
-        shared_data->last_analysis_index = index;
-        shared_data->last_read_index = index;
-        shared_data->analysis_image_count = analysis_image_count;
-      } else if (objectdetection == OBJECT_DETECTION_NONE) {
-        if (packet->analysis_image) {
-          analysis_image_buffer[index]->Assign(*packet->analysis_image);
-          analysis_image_pixelformats[index] = packet->analysis_image->AVPixFormat();
-          Debug(1, "image format %d, for index %d", analysis_image_pixelformats[index], index);
-        } else if (packet->in_frame) {
-          analysis_image_buffer[index]->AVPixFormat(static_cast<AVPixelFormat>(packet->in_frame->format));
-          Debug(1, "in_frame pixformat %d, for index %d, packet %d", packet->in_frame->format, index, packet->image_index);
-          analysis_image_buffer[index]->Assign(packet->in_frame.get());
-          // Take the format the buffer actually adopted: a frame in a format
-          // Image cannot store (NV12 off a cuda/vaapi download) is converted by
-          // Assign, so recording the frame's own format here would publish a
-          // pixel format the shm bytes do not have.
-          analysis_image_pixelformats[index] = analysis_image_buffer[index]->AVPixFormat();
-        } else if (packet->out_frame) {
-          analysis_image_buffer[index]->AVPixFormat(static_cast<AVPixelFormat>(packet->out_frame->format));
-          Debug(1, "out_frame pixformat %d, for index %d, packet %d", packet->out_frame->format, index, packet->image_index);
-          analysis_image_buffer[index]->Assign(packet->out_frame.get());
-          // Take the format the buffer actually adopted: a frame in a format
-          // Image cannot store (NV12 off a cuda/vaapi download) is converted by
-          // Assign, so recording the frame's own format here would publish a
-          // pixel format the shm bytes do not have.
-          analysis_image_pixelformats[index] = analysis_image_buffer[index]->AVPixFormat();
-        } else {
-          Debug(1, "Unable to find an image to assign for index %d packet %d", index, packet->image_index);
-        }
-        shared_analysis_timestamps[index] = zm::chrono::duration_cast<timeval>(packet->timestamp.time_since_epoch());
-        shared_data->last_analysis_index = index;
-        shared_data->last_read_index = index;
-        shared_data->analysis_image_count = analysis_image_count;
-      } else {
-        Warning("Unknown value for Object_Detection: %d (monitor %u, packet %d)",
-                static_cast<int>(objectdetection), id, packet->image_index);
-      }
+      PublishAnalysis(*packet, analysis_image_count);
     } else {
       Debug(3, "Not video, not clearing packets");
     }

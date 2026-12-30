@@ -19,6 +19,7 @@
 
 #include "zm_config.h"
 #include "zm_monitor.h"
+#include "zm_packet.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -149,3 +150,113 @@ TEST_CASE("Monitor::disconnect clears the pointers into the unmapped shared memo
   REQUIRE(monitor.TriggerIsCancel());
 }
 #endif
+
+namespace {
+
+// A monitor with its image rings in ordinary memory, as connect() leaves them.
+class RingMonitor : public Monitor {
+ public:
+  static constexpr int kSlots = 3;
+  RingMonitor() : Monitor() {
+    width = camera_width = 64;
+    height = camera_height = 48;
+    image_buffer_count = kSlots;
+    shm_slot_size = 64 * 48 * 4;
+    shared_data = &data_;
+    data_.last_decoder_index = data_.last_analysis_index = data_.last_read_index = kSlots;
+    shared_timestamps = times_;
+    shared_analysis_timestamps = analysis_times_;
+    image_pixelformats = formats_;
+    analysis_image_pixelformats = analysis_formats_;
+    for (int i = 0; i < kSlots; i++) {
+      formats_[i] = analysis_formats_[i] = AV_PIX_FMT_NONE;
+      image_buffer.push_back(Slot(pixels_[i]));
+      analysis_image_buffer.push_back(Slot(analysis_pixels_[i]));
+    }
+  }
+  ~RingMonitor() {
+    for (Image *i : image_buffer) delete i;
+    for (Image *i : analysis_image_buffer) delete i;
+    image_buffer.clear();
+    analysis_image_buffer.clear();
+    shared_data = nullptr;
+    shared_timestamps = shared_analysis_timestamps = nullptr;
+    image_pixelformats = analysis_image_pixelformats = nullptr;
+  }
+  // What the decoder thread does with a picture
+  void Decoded(int index, uint8_t luma, time_t at) {
+    Image image(64, 48, ZM_COLOUR_GRAY8, ZM_SUBPIX_ORDER_NONE);
+    memset(image.Buffer(), luma, image.Size());
+    WriteShmFrame(index, &image);
+    times_[index] = {at, 0};
+    data_.last_decoder_index = index;
+  }
+  void Analysed(int count, int luma) {
+    ZMPacket packet;
+    packet.image_index = count;
+    packet.timestamp = SystemTimePoint(Seconds(1000 + count));
+    if (luma >= 0) {
+      packet.in_frame = av_frame_ptr{av_frame_alloc()};
+      packet.in_frame->format = AV_PIX_FMT_GRAY8;
+      packet.in_frame->width = 64;
+      packet.in_frame->height = 48;
+      REQUIRE(av_frame_get_buffer(packet.in_frame.get(), 0) == 0);
+      memset(packet.in_frame->data[0], luma, packet.in_frame->linesize[0] * 48);
+    }
+    PublishAnalysis(packet, count);
+  }
+  const SharedData &Data() const { return data_; }
+
+ private:
+  static Image *Slot(uint8_t *pixels) {
+    Image *image = new Image(64, 48, ZM_COLOUR_YUV420P, ZM_SUBPIX_ORDER_YUV420P, pixels, 64 * 48 * 4, 0);
+    image->HoldBuffer(true);
+    return image;
+  }
+  SharedData data_ = {};
+  timeval times_[kSlots] = {}, analysis_times_[kSlots] = {};
+  AVPixelFormat formats_[kSlots], analysis_formats_[kSlots];
+  alignas(64) uint8_t pixels_[kSlots][64 * 48 * 4] = {};
+  alignas(64) uint8_t analysis_pixels_[kSlots][64 * 48 * 4] = {};
+};
+
+}  // namespace
+
+// With only keyframes decoded, most packets have no picture. Analysis still
+// moved on to the next slot for each of them, so a console thumbnail was black
+// or showed whatever was left there. A keyframe interval that is a multiple of
+// the number of slots only ever filled one of them.
+TEST_CASE("A still shows the last decoded picture between keyframes", "[Monitor][keyframes]") {
+  EnsureConfig();
+  RingMonitor monitor;
+  SystemTimePoint at;
+
+  // Analysing has started but no keyframe has come
+  monitor.Analysed(1, -1);
+  CHECK(monitor.LatestImage(at) == nullptr);
+
+  for (int count = 2; count < 50; count++) {
+    CAPTURE(count);
+    const int keyframe = (count - 2) / 15 * 15 + 2;
+    monitor.Analysed(count, count == keyframe ? 50 + count : -1);
+    REQUIRE(monitor.Data().analysis_image_count == count);
+    const Image *image = monitor.LatestImage(at);
+    REQUIRE(image != nullptr);
+    REQUIRE(image->PixFormat() == AV_PIX_FMT_GRAY8);
+    REQUIRE(int(*image->Buffer(10, 10)) == 50 + keyframe);
+    REQUIRE(at == SystemTimePoint(Seconds(1000 + keyframe)));
+  }
+}
+
+TEST_CASE("A still comes from the decoder until something is analysed", "[Monitor][keyframes]") {
+  EnsureConfig();
+  RingMonitor monitor;
+  SystemTimePoint at;
+  CHECK(monitor.LatestImage(at) == nullptr);
+  monitor.Decoded(2, 90, 500);
+  monitor.Analysed(1, -1);
+  const Image *image = monitor.LatestImage(at);
+  REQUIRE(image != nullptr);
+  CHECK(int(*image->Buffer(10, 10)) == 90);
+  CHECK(at == SystemTimePoint(Seconds(500)));
+}
